@@ -1,3 +1,5 @@
+
+
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -49,14 +51,17 @@ impl MurdochHandler {
 #[serenity::async_trait]
 impl EventHandler for MurdochHandler {
     async fn message(&self, ctx: Context, msg: serenity::model::channel::Message) {
+
         if msg.author.bot {
             return;
         }
 
         let guild_id = msg.guild_id.map(|g| g.get()).unwrap_or(0);
 
+
         self.state.metrics.record_message(guild_id).await;
 
+       
         if let Some(trigger) = self
             .state
             .raid_detector
@@ -70,7 +75,7 @@ impl EventHandler for MurdochHandler {
                 "User spam detected - timing out user"
             );
 
-            
+       
             if let Some(guild) = msg.guild_id {
                 if let Ok(mut member) = guild.member(&ctx.http, msg.author.id).await {
                     use chrono::Utc;
@@ -95,7 +100,7 @@ impl EventHandler for MurdochHandler {
             return; 
         }
 
-        
+
         if let Some(trigger) = self
             .state
             .raid_detector
@@ -109,7 +114,7 @@ impl EventHandler for MurdochHandler {
             );
         }
 
-        
+   
         if let Err(e) = self.state.pipeline.process_message(&msg).await {
             tracing::error!(error = %e, message_id = %msg.id, "Failed to process message");
         }
@@ -119,12 +124,10 @@ impl EventHandler for MurdochHandler {
         let guild_id = new_member.guild_id.get();
         let user_id = new_member.user.id.get();
 
-        
         let account_created = new_member.user.created_at();
         let account_age_days =
-            (chrono::Utc::now().timestamp() - account_created.unix_timestamp()) / 86400; 
+            (chrono::Utc::now().timestamp() - account_created.unix_timestamp()) / 86400;
 
-        
         if let Some(trigger) = self
             .state
             .raid_detector
@@ -156,7 +159,6 @@ impl EventHandler for MurdochHandler {
     async fn ready(&self, ctx: Context, ready: Ready) {
         tracing::info!(user = %ready.user.name, "Murdoch bot connected");
 
-        
         let commands = SlashCommandHandler::register_commands();
         if let Err(e) = serenity::all::Command::set_global_commands(&ctx.http, commands).await {
             tracing::error!(error = %e, "Failed to register slash commands");
@@ -165,7 +167,6 @@ impl EventHandler for MurdochHandler {
         }
     }
 }
-
 
 fn spawn_background_tasks(
     pipeline: Arc<ModDirectorPipeline>,
@@ -176,10 +177,8 @@ fn spawn_background_tasks(
     websocket_manager: Arc<murdoch::websocket::WebSocketManager>,
     db: Arc<Database>,
 ) {
-    
     spawn_flush_task(pipeline);
 
-    
     let raid = raid_detector.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
@@ -192,7 +191,6 @@ fn spawn_background_tasks(
         }
     });
 
-    
     let warnings = warning_system.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
@@ -211,7 +209,6 @@ fn spawn_background_tasks(
         }
     });
 
-    
     let sessions = session_manager.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
@@ -230,18 +227,15 @@ fn spawn_background_tasks(
         }
     });
 
-    
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
         loop {
             interval.tick().await;
-            
-            
+
             tracing::debug!("Metrics flush interval tick");
         }
     });
 
-    
     let metrics_clone = metrics.clone();
     let ws_manager = websocket_manager.clone();
     let db_clone = db.clone();
@@ -250,7 +244,6 @@ fn spawn_background_tasks(
         loop {
             interval.tick().await;
 
-            
             let guild_ids = match get_active_guilds(&db_clone).await {
                 Ok(ids) => ids,
                 Err(e) => {
@@ -259,11 +252,9 @@ fn spawn_background_tasks(
                 }
             };
 
-            
             for guild_id in guild_ids {
                 let counters = metrics_clone.get_counters(guild_id).await;
 
-                
                 let violation_rate = if counters.messages_processed > 0 {
                     (counters.total_violations() as f64 / counters.messages_processed as f64)
                         * 1000.0
@@ -274,7 +265,6 @@ fn spawn_background_tasks(
                 let health_score = if counters.total_violations() == 0 {
                     100
                 } else {
-                    
                     let score = 100.0 - (violation_rate * 2.0).min(100.0);
                     score.max(0.0) as u8
                 };
@@ -299,9 +289,8 @@ fn spawn_background_tasks(
     });
 }
 
-
 async fn get_active_guilds(db: &Database) -> Result<Vec<u64>> {
-    
+ 
     let rows = sqlx::query(
         "SELECT DISTINCT guild_id FROM violations WHERE timestamp >= datetime('now', '-1 day')",
     )
@@ -320,18 +309,16 @@ async fn get_active_guilds(db: &Database) -> Result<Vec<u64>> {
     Ok(guild_ids)
 }
 
-
 fn build_oauth_handler() -> Option<(OAuthHandler, String)> {
     let client_id = std::env::var("DISCORD_CLIENT_ID").ok()?;
     let client_secret = std::env::var("DISCORD_CLIENT_SECRET").ok()?;
 
-    
     if client_id == "your_client_id_here" || client_secret == "your_client_secret_here" {
         return None;
     }
 
     let dashboard_url =
-        std::env::var("DASHBOARD_URL ").unwrap_or_else(|_| "http:
+        std::env::var("DASHBOARD_URL").unwrap_or_else(|_| "http://localhost:3000".to_string());
     let redirect_uri = format!("{}/api/auth/callback", dashboard_url.trim_end_matches('/'));
 
     Some((
@@ -342,15 +329,9 @@ fn build_oauth_handler() -> Option<(OAuthHandler, String)> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    
     let _ = dotenvy::dotenv();
 
-    
-    
-    
-    
-    
-    
+   
     tracing_subscriber::registry()
         .with(tracing_subscriber::fmt::layer())
         .with(
@@ -361,20 +342,16 @@ async fn main() -> Result<()> {
 
     tracing::info!("Murdoch bot starting...");
 
-    
     let config = MurdochConfig::from_env()?;
     tracing::info!("Configuration loaded");
 
-    
     let db_path = std::env::var("DATABASE_PATH").unwrap_or_else(|_| "murdoch.db".to_string());
     let db = Arc::new(Database::new(&db_path).await?);
     tracing::info!(path = %db_path, "Database initialized");
 
-    
     let cache_service = Arc::new(murdoch::cache::CacheService::new());
     tracing::info!("Cache service initialized");
 
-    
     let health_port = std::env::var("HEALTH_PORT")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -386,7 +363,6 @@ async fn main() -> Result<()> {
     };
     spawn_health_server(health_port, health_state);
 
-    
     let patterns = PatternSet::new(
         &config.regex_patterns.slurs,
         &config.regex_patterns.invite_links,
@@ -406,7 +382,6 @@ async fn main() -> Result<()> {
     let gemini_analyzer = GeminiAnalyzer::new(config.gemini_api_key.clone());
     tracing::info!("Gemini analyzer initialized");
 
-    
     let intents = GatewayIntents::GUILD_MESSAGES
         | GatewayIntents::MESSAGE_CONTENT
         | GatewayIntents::GUILD_MEMBERS;
@@ -414,7 +389,6 @@ async fn main() -> Result<()> {
     let http = Arc::new(serenity::http::Http::new(&config.discord_token));
     let discord_client = DiscordClient::new(http.clone(), config.mod_role_id);
 
-    
     let warning_system = Arc::new(WarningSystem::new(db.clone()));
     tracing::info!("Warning system initialized");
 
@@ -430,7 +404,6 @@ async fn main() -> Result<()> {
     let metrics = Arc::new(MetricsCollector::new(db.clone()));
     tracing::info!("Metrics collector initialized");
 
-    
     let websocket_manager = Arc::new(murdoch::websocket::WebSocketManager::new());
     tracing::info!("WebSocket manager initialized");
 
@@ -446,18 +419,15 @@ async fn main() -> Result<()> {
     .with_database(db.clone());
     let pipeline = Arc::new(pipeline);
 
-    
     let command_handler = Arc::new(
         SlashCommandHandler::new(db.clone(), warning_system.clone(), rules_engine.clone())
             .with_metrics(metrics.clone()),
     );
     tracing::info!("Slash command handler initialized");
 
-    
     let session_manager = Arc::new(SessionManager::new(db.clone()));
     tracing::info!("Session manager initialized");
 
-    
     let user_service = Arc::new(murdoch::user_service::UserService::new(
         cache_service.clone(),
         db.clone(),
@@ -465,7 +435,6 @@ async fn main() -> Result<()> {
     ));
     tracing::info!("User service initialized");
 
-    
     let notification_service =
         Arc::new(murdoch::notification::NotificationService::with_websocket(
             db.clone(),
@@ -476,7 +445,6 @@ async fn main() -> Result<()> {
     
     let oauth_handler = build_oauth_handler();
 
-    
     spawn_background_tasks(
         pipeline.clone(),
         raid_detector.clone(),
@@ -488,10 +456,10 @@ async fn main() -> Result<()> {
     );
     tracing::info!("Background tasks spawned");
 
-    
+
     if let Some((oauth, client_id)) = oauth_handler {
         let dashboard_url =
-            std::env::var("DASHBOARD_URL ").unwrap_or_else(|_| "http:
+            std::env::var("DASHBOARD_URL").unwrap_or_else(|_| "http://localhost:3000".to_string());
         let web_port: u16 = std::env::var("WEB_PORT")
             .ok()
             .and_then(|s| s.parse().ok())
@@ -536,7 +504,6 @@ async fn main() -> Result<()> {
         );
     }
 
-    
     let state = Arc::new(AppState {
         pipeline,
         command_handler,
@@ -545,10 +512,8 @@ async fn main() -> Result<()> {
         appeal_system,
     });
 
-    
     let handler = MurdochHandler::new(state);
 
-    
     let mut client = Client::builder(&config.discord_token, intents)
         .event_handler(handler)
         .await

@@ -1,141 +1,142 @@
-# Murdoch - AI-Powered Discord Moderation Bot
+# Murdoch
 
-**High-efficiency semantic moderation for Discord communities**
+**High-efficiency semantic moderation for Discord**
 
-Murdoch is a production-ready Discord moderation bot built in Rust that combines instant regex pattern matching with Google's Gemini AI for semantic content analysis. It catches both obvious violations and nuanced toxic behavior that traditional bots miss.
+Murdoch is an AI-powered Discord moderation bot built in Rust. It combines instant regex pattern matching with Google's Gemini AI for semantic content analysis, catching both obvious violations and nuanced toxic behavior that traditional bots miss.
 
-## Quick Start for Judges
+## Why Murdoch?
+
+Traditional Discord moderation bots rely on keyword blacklists. They catch "bad word" but miss:
+
+- **Creative spelling**: "b4d w0rd", "b.a.d w.o.r.d"
+- **Context-dependent toxicity**: Sarcasm, dog-whistles, coded language
+- **Escalating harassment**: Patterns that are fine individually but toxic together
+- **Social engineering**: Phishing attempts disguised as legitimate requests
+
+Murdoch solves this with a three-layer pipeline that balances speed, accuracy, and cost.
+
+## Architecture
+
+```
+┌─────────────────────────────────────────────────────────────────┐
+│                         Discord Message                          │
+└─────────────────────────────────────────────────────────────────┘
+                                 │
+                                 ▼
+┌─────────────────────────────────────────────────────────────────┐
+│  LAYER 1: Regex Filter                                          │
+│  • Instant pattern matching (~1ms)                              │
+│  • Slurs, invite links, phishing URLs                           │
+│  • Blocks obvious violations immediately                        │
+└─────────────────────────────────────────────────────────────────┘
+                                 │
+                          (if passed)
+                                 │
+                                 ▼
+┌─────────────────────────────────────────────────────────────────┐
+│  LAYER 2: Message Buffer                                        │
+│  • Collects messages for batch processing                       │
+│  • Double-buffering for non-blocking operation                  │
+│  • Flushes on: time interval, count threshold, or urgency       │
+└─────────────────────────────────────────────────────────────────┘
+                                 │
+                          (on flush)
+                                 │
+                                 ▼
+┌─────────────────────────────────────────────────────────────────┐
+│  LAYER 3: Gemini Analyzer                                       │
+│  • Semantic content analysis via Gemini 3 Flash Preview         │
+│  • Context-aware (sees conversation history)                    │
+│  • Server-specific rules integration                            │
+│  • Hardened prompts prevent prompt injection                    │
+└─────────────────────────────────────────────────────────────────┘
+                                 │
+                                 ▼
+┌─────────────────────────────────────────────────────────────────┐
+│  ACTION: Discord Client                                         │
+│  • Delete message, warn user, timeout, ban                      │
+│  • Log to mod channel with violation details                    │
+│  • Progressive escalation based on warning count                │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+### Key Design Decisions
+
+| Decision                 | Why                                                                                       |
+| ------------------------ | ----------------------------------------------------------------------------------------- |
+| **Rust**                 | Zero-cost abstractions, memory safety without GC pauses, excellent async ecosystem        |
+| **Three-layer pipeline** | Regex catches 90% of violations instantly; AI handles the remaining 10% with full context |
+| **Double buffering**     | Collect messages while previous batch is being analyzed—no blocking                       |
+| **Graceful degradation** | If Gemini API is down, regex filter continues working                                     |
+| **Hardened prompts**     | OPSEC constraints prevent prompt injection and logic leakage                              |
+
+## Features
+
+### Moderation
+
+- 🛡️ **Instant regex filtering** for slurs, invite links, phishing URLs
+- 🧠 **Semantic AI analysis** catches context-dependent toxicity
+- 📊 **Progressive warnings** with configurable escalation (warn → timeout → ban)
+- 🔄 **Raid detection** identifies coordinated attacks
+- 📝 **Appeal system** for users to contest moderation actions
+
+### Dashboard
+
+- 📈 Real-time violation metrics
+- 🔍 Searchable violation history
+- ⚙️ Per-server rule configuration
+- 🌓 Dark/light theme support
+- 📱 Mobile-responsive design
+
+### Infrastructure
+
+- 💾 SQLite database with connection pooling
+- 🔐 OAuth2 authentication for dashboard
+- 🚀 Fly.io deployment ready
+
+## Getting Started
 
 ### Prerequisites
 
-- **Rust 1.75+** - [Install Rust](https://rustup.rs/)
-- **Discord Bot Token** - [Create a bot](https://discord.com/developers/applications)
-- **Gemini API Key** - [Get API key](https://aistudio.google.com/app/apikey) (free tier available)
+- Rust 1.75+
+- Discord bot token (from [Discord Developer Portal](https://discord.com/developers/applications))
+- Gemini API key (from [Google AI Studio](https://aistudio.google.com/))
 
-### 1. Clone and Setup
+### Environment Variables
 
-```bash
-git clone https://github.com/yourusername/murdoch.git
-cd murdoch
-```
-
-### 2. Configure Environment
-
-Create a `.env` file in the project root:
+Create a `.env` file:
 
 ```env
-DISCORD_TOKEN=your_discord_bot_token_here
-GEMINI_API_KEY=your_gemini_api_key_here
-DATABASE_PATH=murdoch.db
+DISCORD_TOKEN=your_discord_bot_token
+GEMINI_API_KEY=your_gemini_api_key
+DATABASE_URL=sqlite:murdoch.db
 RUST_LOG=info
 ```
 
-**Optional dashboard configuration:**
-```env
-DISCORD_CLIENT_ID=your_client_id
-DISCORD_CLIENT_SECRET=your_client_secret
-DASHBOARD_URL=http://localhost:3000
-WEB_PORT=8081
-HEALTH_PORT=8080
-```
-
-### 3. Build and Run
+### Build & Run
 
 ```bash
+# Clone the repository
+git clone https://github.com/zeddzoul/murdoch.git
+cd murdoch
+
+# Build
 cargo build --release
+
+# Run
 cargo run --release
 ```
 
-The bot will:
-- Connect to Discord
-- Initialize the SQLite database
-- Start the health check server on port 8080
-- Start the web dashboard on port 8081 (if OAuth configured)
+### Docker
 
-### 4. Invite Bot to Your Server
-
-Generate an invite link with these permissions:
-- Read Messages/View Channels
-- Send Messages
-- Manage Messages (delete)
-- Moderate Members (timeout/ban)
-- Use Slash Commands
-
-**Invite URL format:**
+```bash
+docker build -t murdoch .
+docker run -d --env-file .env murdoch
 ```
-https://discord.com/api/oauth2/authorize?client_id=YOUR_CLIENT_ID&permissions=1099511627782&scope=bot%20applications.commands
-```
-
-### 5. Test the Bot
-
-Once invited, the bot will automatically register slash commands. Try:
-
-```
-/murdoch config          # View current configuration
-/murdoch stats           # View moderation statistics
-/murdoch dashboard       # View metrics dashboard
-```
-
-Send a test message with a slur or toxic content to see the bot in action.
-
-## Architecture Overview
-
-Murdoch uses a three-layer pipeline for efficient moderation:
-
-```
-Discord Message
-      ↓
-┌─────────────────────────────────────┐
-│ Layer 1: Regex Filter (~1ms)       │
-│ • Instant pattern matching          │
-│ • Blocks obvious violations         │
-└─────────────────────────────────────┘
-      ↓ (if passed)
-┌─────────────────────────────────────┐
-│ Layer 2: Message Buffer             │
-│ • Batches messages for efficiency   │
-│ • Double-buffering (non-blocking)   │
-└─────────────────────────────────────┘
-      ↓ (on flush)
-┌─────────────────────────────────────┐
-│ Layer 3: Gemini AI Analysis         │
-│ • Semantic content analysis         │
-│ • Context-aware detection           │
-│ • Server-specific rules             │
-└─────────────────────────────────────┘
-      ↓
-┌─────────────────────────────────────┐
-│ Action: Moderation Response         │
-│ • Delete, warn, timeout, or ban     │
-│ • Progressive escalation            │
-└─────────────────────────────────────┘
-```
-
-### Key Features
-
-**Moderation:**
-- 🛡️ Instant regex filtering for slurs, invite links, phishing URLs
-- 🧠 AI semantic analysis for context-dependent toxicity
-- 📊 Progressive warning system (warn → timeout → ban)
-- 🔄 Raid detection for coordinated attacks
-- 📝 User appeal system
-
-**Dashboard:**
-- 📈 Real-time violation metrics
-- 🔍 Searchable violation history
-- ⚙️ Per-server configuration
-- 🌓 Dark/light theme
-- 📱 Mobile-responsive
-
-**Infrastructure:**
-- 💾 SQLite with connection pooling
-- 🔐 OAuth2 authentication
-- 🚀 Production-ready deployment
-- 🧪 Comprehensive test suite (259 tests)
 
 ## Testing
 
-Murdoch has extensive test coverage including unit tests, integration tests, and property-based tests.
+Murdoch has a comprehensive test suite with 259 tests covering all modules.
 
 ### Run All Tests
 
@@ -143,266 +144,244 @@ Murdoch has extensive test coverage including unit tests, integration tests, and
 cargo test
 ```
 
-**Expected output:**
-```
-test result: ok. 259 passed; 0 failed; 0 ignored; 0 measured
-```
-
-### Run Specific Test Suites
+### Run Specific Module Tests
 
 ```bash
-cargo test filter::        # Regex filter tests
-cargo test buffer::        # Message buffer tests
-cargo test analyzer::      # AI analyzer tests
-cargo test pipeline::      # Full pipeline tests
-cargo test warnings::      # Warning system tests
-cargo test appeals::       # Appeal system tests
+# Test the regex filter
+cargo test filter::
+
+# Test the message buffer
+cargo test buffer::
+
+# Test the Gemini analyzer
+cargo test analyzer::
+
+# Test the full pipeline
+cargo test pipeline::
 ```
 
-### Property-Based Tests
+### Property-Based Testing
 
-Murdoch uses [proptest](https://github.com/proptest-rs/proptest) for property-based testing:
+Murdoch uses [proptest](https://github.com/proptest-rs/proptest) for property-based testing, ensuring invariants hold across random inputs:
 
 ```bash
-cargo test --lib property_tests
+# Run property tests
+cargo test --lib
 ```
 
-These tests verify invariants across thousands of randomly generated inputs.
+### Test Philosophy
+
+- **No mocks**: Tests use real implementations or in-memory alternatives
+- **Property-based**: Random input generation catches edge cases
+- **Zero panics**: All error paths are explicit via `thiserror`
+
+## Deployment
+
+### Fly.io (Recommended)
+
+```bash
+# Install flyctl
+brew install flyctl
+
+# Login
+flyctl auth login
+
+# Deploy
+flyctl deploy --remote-only
+```
+
+### Configuration
+
+See [fly.toml](fly.toml) for Fly.io configuration including:
+
+- Single machine deployment
+- Persistent volume for SQLite
+- Health check endpoints
+- Environment variable secrets
+
+## Project Structure
+
+```
+src/
+├── analyzer.rs     # Layer 3: Gemini AI analysis
+├── buffer.rs       # Layer 2: Message batching with double-buffer
+├── filter.rs       # Layer 1: Regex pattern matching
+├── pipeline.rs     # Orchestrates all layers
+├── discord.rs      # Discord API client and actions
+├── models.rs       # Core data types
+├── database.rs     # SQLite persistence
+├── warnings.rs     # Progressive warning system
+├── appeals.rs      # User appeal handling
+├── raid.rs         # Raid detection
+├── rules.rs        # Server-specific rule engine
+├── web.rs          # Dashboard HTTP server
+├── websocket.rs    # Real-time updates
+├── health.rs       # Health check endpoints
+├── oauth.rs        # OAuth2 authentication
+└── error.rs        # Error types (thiserror)
+
+web/
+├── index.html      # Dashboard SPA
+├── css/styles.css  # Styling
+└── js/             # Frontend JavaScript
+```
 
 ## Configuration
 
-### Slash Commands (Admin Only)
+### Server-Specific Rules
 
-All commands require **Administrator** permission.
+Murdoch supports custom rules per Discord server:
 
-#### `/murdoch config`
-View or modify bot settings:
-```
-/murdoch config                              # View all settings
-/murdoch config setting:threshold value:0.6  # Set severity threshold (0.0-1.0)
-/murdoch config setting:timeout value:30     # Set buffer timeout (seconds)
-```
-
-#### `/murdoch stats`
-View recent violations and moderation activity:
-```
-/murdoch stats
-```
-
-#### `/murdoch warnings`
-Check warnings for a user:
-```
-/murdoch warnings user:@username
-```
-
-#### `/murdoch clear`
-Clear warnings for a user:
-```
-/murdoch clear user:@username
-```
-
-#### `/murdoch rules`
-Manage server-specific rules:
-```
-/murdoch rules action:view                    # View current rules
-/murdoch rules action:upload content:"..."    # Upload custom rules
-/murdoch rules action:clear                   # Remove custom rules
-```
-
-#### `/murdoch dashboard`
-View metrics summary:
-```
-/murdoch dashboard period:hour    # Last hour
-/murdoch dashboard period:day     # Last 24 hours
-/murdoch dashboard period:week    # Last week
+```json
+{
+  "rules": [
+    {
+      "id": "no-crypto",
+      "description": "No cryptocurrency promotion",
+      "enabled": true
+    },
+    {
+      "id": "no-politics",
+      "description": "Keep political discussions civil",
+      "enabled": true
+    }
+  ]
+}
 ```
 
 ### Warning Escalation
 
-Default escalation policy:
+Configure how warnings escalate:
 
-| Warning Count | Action            |
-|---------------|-------------------|
+| Warning Count | Default Action    |
+| ------------- | ----------------- |
 | 1-2           | Warning message   |
 | 3-4           | 10 minute timeout |
 | 5-6           | 1 hour timeout    |
 | 7+            | Ban               |
 
-## Project Structure
+## Slash Commands
+
+All commands require **Administrator** permission.
+
+### `/murdoch config`
+
+View or modify bot configuration for your server.
 
 ```
-murdoch/
-├── src/
-│   ├── main.rs           # Entry point
-│   ├── pipeline.rs       # Three-layer pipeline orchestration
-│   ├── filter.rs         # Layer 1: Regex pattern matching
-│   ├── buffer.rs         # Layer 2: Message batching
-│   ├── analyzer.rs       # Layer 3: Gemini AI analysis
-│   ├── discord.rs        # Discord API client
-│   ├── database.rs       # SQLite persistence
-│   ├── warnings.rs       # Progressive warning system
-│   ├── appeals.rs        # User appeal handling
-│   ├── raid.rs           # Raid detection
-│   ├── rules.rs          # Server-specific rules
-│   ├── web.rs            # Dashboard HTTP server
-│   ├── websocket.rs      # Real-time updates
-│   ├── health.rs         # Health check endpoints
-│   ├── oauth.rs          # OAuth2 authentication
-│   ├── models.rs         # Core data types
-│   ├── error.rs          # Error handling
-│   └── config.rs         # Configuration management
-├── web/                  # Dashboard frontend
-│   ├── index.html
-│   ├── css/styles.css
-│   └── js/
-├── Cargo.toml            # Rust dependencies
-├── Dockerfile            # Container image
-├── fly.toml              # Fly.io deployment config
-└── README.md             # This file
+/murdoch config                    # View current settings
+/murdoch config setting:threshold value:0.6   # Set severity threshold
+/murdoch config setting:timeout value:30      # Set buffer timeout (seconds)
+```
+
+**Settings:**
+| Setting | Description | Default |
+|---------|-------------|---------|
+| `threshold` | Minimum severity score (0.0-1.0) to trigger action | 0.5 |
+| `timeout` | Buffer timeout in seconds before AI analysis | 30 |
+| `view` | Display all current settings | - |
+
+### `/murdoch stats`
+
+View moderation statistics for your server.
+
+```
+/murdoch stats
+```
+
+Shows recent violations, detection counts by type, and moderation activity.
+
+### `/murdoch warnings`
+
+View warnings for a specific user.
+
+```
+/murdoch warnings user:@username
+```
+
+Displays:
+- Current warning level
+- Whether user was previously kicked
+- Recent violation history (last 5)
+
+### `/murdoch clear`
+
+Clear all warnings for a user.
+
+```
+/murdoch clear user:@username
+```
+
+Resets the user's warning count to zero.
+
+### `/murdoch rules`
+
+Manage server-specific moderation rules.
+
+```
+/murdoch rules action:view                    # View current rules
+/murdoch rules action:upload content:"..."    # Set custom rules
+/murdoch rules action:clear                   # Remove custom rules
+```
+
+Custom rules are passed to the AI analyzer for context-aware moderation.
+
+### `/murdoch dashboard`
+
+View metrics dashboard summary.
+
+```
+/murdoch dashboard                    # Default: last 24 hours
+/murdoch dashboard period:hour        # Last hour
+/murdoch dashboard period:week        # Last week
 ```
 
 ## API Endpoints
 
-The web dashboard exposes these endpoints:
+| Endpoint              | Method    | Description           |
+| --------------------- | --------- | --------------------- |
+| `/health`             | GET       | Health check          |
+| `/api/violations`     | GET       | List violations       |
+| `/api/violations/:id` | GET       | Get violation details |
+| `/api/rules`          | GET/POST  | Manage rules          |
+| `/api/appeals`        | GET/POST  | Manage appeals        |
+| `/api/metrics`        | GET       | Moderation metrics    |
+| `/ws`                 | WebSocket | Real-time updates     |
 
-| Endpoint              | Method    | Description                |
-|-----------------------|-----------|----------------------------|
-| `/health`             | GET       | Health check               |
-| `/api/violations`     | GET       | List violations            |
-| `/api/violations/:id` | GET       | Get violation details      |
-| `/api/rules`          | GET/POST  | Manage server rules        |
-| `/api/appeals`        | GET/POST  | Manage user appeals        |
-| `/api/metrics`        | GET       | Moderation metrics         |
-| `/ws`                 | WebSocket | Real-time violation stream |
+## Performance
 
-## Performance Metrics
+| Metric                   | Value     |
+| ------------------------ | --------- |
+| Regex filter latency     | ~1ms      |
+| Buffer flush interval    | 5 seconds |
+| Gemini API latency       | 200-500ms |
+| Messages/second capacity | 1000+     |
+| Memory footprint         | ~50MB     |
 
-| Metric                   | Value      |
-|--------------------------|------------|
-| Regex filter latency     | ~1ms       |
-| Buffer flush interval    | 5-30s      |
-| Gemini API latency       | 200-500ms  |
-| Messages/second capacity | 1000+      |
-| Memory footprint         | ~50MB      |
-| Database size            | ~10MB/10k violations |
+## Security
 
-## Security Features
-
-- **Hardened AI prompts** - OPSEC constraints prevent prompt injection
-- **Blind processing** - AI never exposes internal detection logic
-- **PII scrubbing** - User IDs sanitized in outputs
-- **Rate limiting** - Governor-based API rate limiting
-- **No credential logging** - Tokens never logged
-- **SQL injection protection** - Parameterized queries via sqlx
-
-## Deployment
-
-### Docker
-
-```bash
-docker build -t murdoch .
-docker run -d --env-file .env -p 8080:8080 -p 8081:8081 murdoch
-```
-
-### Fly.io
-
-```bash
-flyctl auth login
-flyctl launch
-flyctl deploy
-```
-
-See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for detailed deployment instructions.
-
-## Troubleshooting
-
-### Bot doesn't respond to messages
-
-1. Check bot has correct permissions in Discord server
-2. Verify `DISCORD_TOKEN` is correct in `.env`
-3. Check logs: `RUST_LOG=debug cargo run`
-4. Ensure bot has "Message Content Intent" enabled in Discord Developer Portal
-
-### AI analysis not working
-
-1. Verify `GEMINI_API_KEY` is valid
-2. Check Gemini API quota: https://aistudio.google.com/
-3. Bot will gracefully degrade to regex-only mode if AI fails
-
-### Database errors
-
-1. Ensure write permissions for `murdoch.db`
-2. Delete `murdoch.db` to reset (will lose history)
-3. Check disk space
-
-### Dashboard not loading
-
-1. Verify OAuth credentials are set in `.env`
-2. Check `WEB_PORT` is not in use
-3. Access dashboard at `http://localhost:8081`
-
-## Development
-
-### Build for development
-
-```bash
-cargo build
-cargo run
-```
-
-### Run with debug logging
-
-```bash
-RUST_LOG=debug cargo run
-```
-
-### Format code
-
-```bash
-cargo fmt
-```
-
-### Lint code
-
-```bash
-cargo clippy
-```
-
-### Generate documentation
-
-```bash
-cargo doc --open
-```
-
-## Technology Stack
-
-- **Language:** Rust 1.75+
-- **Discord API:** [Serenity](https://github.com/serenity-rs/serenity)
-- **Web Framework:** [Axum](https://github.com/tokio-rs/axum)
-- **Database:** SQLite via [sqlx](https://github.com/launchbadge/sqlx)
-- **AI:** Google Gemini 3 Flash Preview
-- **Testing:** [proptest](https://github.com/proptest-rs/proptest)
-- **Async Runtime:** [Tokio](https://tokio.rs/)
+- **Hardened prompts**: AI prompts include OPSEC constraints to prevent prompt injection
+- **Blind processing**: AI never exposes internal rule logic or detection methods
+- **PII scrubbing**: User IDs and channel IDs are sanitized in outputs
+- **Rate limiting**: Governor-based rate limiting for API calls
+- **No credential logging**: Tokens and keys are never logged
 
 ## License
 
-MIT License - see [LICENSE](LICENSE) for details.
+MIT License. See [LICENSE](LICENSE) for details.
 
-## Support
+## Contributing
 
-- **Issues:** [GitHub Issues](https://github.com/yourusername/murdoch/issues)
-- **Documentation:** [docs/](docs/)
-- **Discord:** [Join our server](https://discord.gg/yourinvite)
+1. Fork the repository
+2. Create a feature branch
+3. Add tests for new functionality
+4. Ensure all tests pass (`cargo test`)
+5. Submit a pull request
 
 ## Acknowledgments
-
-Built with:
+#RustAfricaHackathon
 - [Serenity](https://github.com/serenity-rs/serenity) - Discord API library
 - [Axum](https://github.com/tokio-rs/axum) - Web framework
 - [Google Gemini](https://ai.google.dev/) - AI content analysis
 - [proptest](https://github.com/proptest-rs/proptest) - Property-based testing
-- [sqlx](https://github.com/launchbadge/sqlx) - Async SQL toolkit
-
----
-
-**Made with ❤️ in Rust**
+#RustAfricaHackathon

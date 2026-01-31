@@ -1,7 +1,3 @@
-
-
-
-
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -12,27 +8,21 @@ use tokio::sync::{Mutex, RwLock};
 
 use crate::error::{MurdochError, Result};
 
-
 struct GuildCacheEntry {
     guilds: Vec<UserGuild>,
     cached_at: Instant,
 }
 
-
 const GUILD_CACHE_TTL: Duration = Duration::from_secs(300);
-
 
 pub struct OAuthHandler {
     client_id: String,
     client_secret: String,
     redirect_uri: String,
     http_client: Client,
-    
     guild_cache: Arc<RwLock<HashMap<String, GuildCacheEntry>>>,
-    
     fetch_locks: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
 }
-
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OAuthTokens {
@@ -43,7 +33,6 @@ pub struct OAuthTokens {
     pub scope: String,
 }
 
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiscordUser {
     pub id: String,
@@ -52,7 +41,6 @@ pub struct DiscordUser {
     pub avatar: Option<String>,
     pub global_name: Option<String>,
 }
-
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UserGuild {
@@ -66,12 +54,11 @@ pub struct UserGuild {
 }
 
 impl UserGuild {
-    
     pub fn is_admin(&self) -> bool {
         let perms_str = match &self.permissions {
             Some(serde_json::Value::String(s)) => s.clone(),
             Some(serde_json::Value::Number(n)) => n.to_string(),
-            _ => return self.owner, 
+            _ => return self.owner,
         };
 
         perms_str
@@ -80,7 +67,6 @@ impl UserGuild {
             .unwrap_or(self.owner)
     }
 }
-
 
 #[derive(Debug, Deserialize)]
 struct TokenResponse {
@@ -92,7 +78,6 @@ struct TokenResponse {
 }
 
 impl OAuthHandler {
-    
     pub fn new(client_id: String, client_secret: String, redirect_uri: String) -> Self {
         Self {
             client_id,
@@ -104,11 +89,10 @@ impl OAuthHandler {
         }
     }
 
-    
     pub fn authorization_url(&self, state: &str) -> String {
         let scopes = "identify guilds";
         format!(
-            "https:
+            "https://discord.com/api/oauth2/authorize?client_id={}&redirect_uri={}&response_type=code&scope={}&state={}",
             self.client_id,
             urlencoding::encode(&self.redirect_uri),
             urlencoding::encode(scopes),
@@ -116,7 +100,6 @@ impl OAuthHandler {
         )
     }
 
-    
     pub async fn exchange_code(&self, code: &str) -> Result<OAuthTokens> {
         let params = [
             ("client_id", self.client_id.as_str()),
@@ -128,7 +111,7 @@ impl OAuthHandler {
 
         let response = self
             .http_client
-            .post("https:
+            .post("https://discord.com/api/oauth2/token")
             .form(&params)
             .send()
             .await
@@ -157,7 +140,6 @@ impl OAuthHandler {
         })
     }
 
-    
     pub async fn refresh_tokens(&self, refresh_token: &str) -> Result<OAuthTokens> {
         let params = [
             ("client_id", self.client_id.as_str()),
@@ -168,7 +150,7 @@ impl OAuthHandler {
 
         let response = self
             .http_client
-            .post("https:
+            .post("https://discord.com/api/oauth2/token")
             .form(&params)
             .send()
             .await
@@ -197,11 +179,10 @@ impl OAuthHandler {
         })
     }
 
-    
     pub async fn get_user(&self, access_token: &str) -> Result<DiscordUser> {
         let response = self
             .http_client
-            .get("https:
+            .get("https://discord.com/api/users/@me")
             .header("Authorization", format!("Bearer {}", access_token))
             .send()
             .await
@@ -222,12 +203,10 @@ impl OAuthHandler {
             .map_err(|e| MurdochError::OAuth(format!("Failed to parse user response: {}", e)))
     }
 
-    
     fn cache_key(access_token: &str) -> String {
         access_token.chars().take(16).collect()
     }
 
-    
     async fn get_fetch_lock(&self, key: &str) -> Arc<Mutex<()>> {
         let mut locks = self.fetch_locks.lock().await;
         locks
@@ -236,12 +215,9 @@ impl OAuthHandler {
             .clone()
     }
 
-    
-    
     pub async fn get_user_guilds(&self, access_token: &str) -> Result<Vec<UserGuild>> {
         let key = Self::cache_key(access_token);
 
-        
         {
             let cache = self.guild_cache.read().await;
             if let Some(entry) = cache.get(&key) {
@@ -252,11 +228,9 @@ impl OAuthHandler {
             }
         }
 
-        
         let fetch_lock = self.get_fetch_lock(&key).await;
         let _guard = fetch_lock.lock().await;
 
-        
         {
             let cache = self.guild_cache.read().await;
             if let Some(entry) = cache.get(&key) {
@@ -269,10 +243,9 @@ impl OAuthHandler {
 
         tracing::info!("Fetching guilds from Discord API");
 
-        
         let response = self
             .http_client
-            .get("https:
+            .get("https://discord.com/api/users/@me/guilds")
             .header("Authorization", format!("Bearer {}", access_token))
             .send()
             .await
@@ -292,7 +265,6 @@ impl OAuthHandler {
             .await
             .map_err(|e| MurdochError::OAuth(format!("Failed to parse guilds response: {}", e)))?;
 
-        
         {
             let mut cache = self.guild_cache.write().await;
             cache.insert(
@@ -307,7 +279,6 @@ impl OAuthHandler {
         Ok(guilds)
     }
 
-    
     pub async fn get_admin_guilds(&self, access_token: &str) -> Result<Vec<UserGuild>> {
         let guilds = self.get_user_guilds(access_token).await?;
         Ok(guilds.into_iter().filter(|g| g.is_admin()).collect())
@@ -327,6 +298,7 @@ mod tests {
             owner: false,
             permissions: Some(serde_json::json!("8")),
         };
+
         assert!(guild.is_admin());
     }
 
@@ -339,6 +311,7 @@ mod tests {
             owner: false,
             permissions: Some(serde_json::json!("2147483656")),
         };
+
         assert!(guild.is_admin());
     }
 
@@ -351,6 +324,7 @@ mod tests {
             owner: false,
             permissions: Some(serde_json::json!("104324673")),
         };
+
         assert!(!guild.is_admin());
     }
 
@@ -363,6 +337,7 @@ mod tests {
             owner: false,
             permissions: Some(serde_json::json!("0")),
         };
+
         assert!(!guild.is_admin());
     }
 
@@ -371,7 +346,7 @@ mod tests {
         let handler = crate::oauth::OAuthHandler::new(
             "client123".to_string(),
             "secret".to_string(),
-            "https:
+            "https://example.com/callback".to_string(),
         );
 
         let url = handler.authorization_url("state123");
@@ -392,12 +367,6 @@ mod property_tests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(100))]
 
-        
-        
-        
-        
-        
-        
         #[test]
         fn prop_guild_permission_filtering(
             guilds in proptest::collection::vec(
@@ -420,10 +389,17 @@ mod property_tests {
                 })
                 .collect();
 
-            let admin_guilds: Vec<&UserGuild> = user_guilds.iter().filter(|g| g.is_admin()).collect();
+            let admin_guilds: Vec<&UserGuild> = user_guilds
+                .iter()
+                .filter(|g| g.is_admin())
+                .collect();
 
             for guild in &admin_guilds {
-                assert!(guild.is_admin(), "Guild {} should have ADMINISTRATOR permission", guild.id);
+                assert!(
+                    guild.is_admin(),
+                    "Guild {} should have ADMINISTRATOR permission",
+                    guild.id
+                );
             }
 
             for guild in &user_guilds {
@@ -431,9 +407,17 @@ mod property_tests {
                 let in_admin_list = admin_guilds.iter().any(|g| g.id == guild.id);
 
                 if is_admin {
-                    assert!(in_admin_list, "Admin guild {} should be in filtered list", guild.id);
+                    assert!(
+                        in_admin_list,
+                        "Admin guild {} should be in filtered list",
+                        guild.id
+                    );
                 } else {
-                    assert!(!in_admin_list, "Non-admin guild {} should not be in filtered list", guild.id);
+                    assert!(
+                        !in_admin_list,
+                        "Non-admin guild {} should not be in filtered list",
+                        guild.id
+                    );
                 }
             }
         }

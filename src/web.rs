@@ -1,6 +1,6 @@
-
-
-
+//! Web dashboard API router and handlers.
+//!
+//! Provides REST API endpoints for the web dashboard.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -31,7 +31,7 @@ const SESSION_COOKIE: &str = "murdoch_session";
 
 type ApiError = (StatusCode, Json<ErrorResponse>);
 
-
+/// Request logging middleware layer
 #[derive(Clone)]
 pub struct RequestLoggingLayer;
 
@@ -43,7 +43,7 @@ impl<S> Layer<S> for RequestLoggingLayer {
     }
 }
 
-
+/// Service that logs all requests with method, path, status, and response time
 #[derive(Clone)]
 pub struct RequestLoggingService<S> {
     inner: S,
@@ -76,7 +76,7 @@ where
             let duration = start.elapsed();
             let status = response.status();
 
-
+            // Log request with structured fields
             tracing::info!(
                 method = %method,
                 path = %uri.path(),
@@ -108,8 +108,14 @@ pub struct AppState {
     pub discord_http: Option<Arc<serenity::http::Http>>,
 }
 
+/// Request deduplication service that shares futures for identical in-flight requests.
+///
+/// This prevents duplicate API calls when multiple clients request the same data simultaneously.
+/// Uses DashMap for lock-free concurrent access and oneshot channels to share results.
 pub struct RequestDeduplicator {
+    /// In-flight requests keyed by (method, path, params_hash)
     in_flight: Arc<DashMap<String, tokio::sync::broadcast::Sender<Result<Vec<u8>, String>>>>,
+    /// Metrics tracking
     deduplicated_count: Arc<AtomicU64>,
     total_requests: Arc<AtomicU64>,
 }
@@ -123,6 +129,7 @@ impl RequestDeduplicator {
         }
     }
 
+    /// Generate a unique key for a request based on method, path, and query parameters
     fn request_key(method: &Method, uri: &Uri) -> String {
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
@@ -138,6 +145,11 @@ impl RequestDeduplicator {
         format!("{}:{}:{:x}", method.as_str(), uri.path(), hash)
     }
 
+    /// Execute a request with deduplication.
+    ///
+    /// If an identical request is already in-flight, this will wait for and return
+    /// the same result. Otherwise, it executes the provided future and shares the
+    /// result with any concurrent identical requests.
     pub async fn deduplicate<F, T>(
         &self,
         method: &Method,
@@ -152,16 +164,16 @@ impl RequestDeduplicator {
 
         let key = Self::request_key(method, uri);
 
-
+        // Try to get existing in-flight request
         if let Some(tx) = self.in_flight.get(&key) {
-
+            // Request is already in-flight, subscribe to its result
             self.deduplicated_count.fetch_add(1, Ordering::Relaxed);
             let mut rx = tx.subscribe();
 
-
+            // Wait for the result
             match rx.recv().await {
                 Ok(Ok(bytes)) => {
-
+                    // Deserialize the shared result
                     serde_json::from_slice(&bytes)
                         .map_err(|e| format!("Deserialization error: {}", e))
                 }
@@ -169,14 +181,14 @@ impl RequestDeduplicator {
                 Err(_) => Err("Channel closed".to_string()),
             }
         } else {
-
+            // No in-flight request, create a new broadcast channel
             let (tx, _rx) = tokio::sync::broadcast::channel(16);
             self.in_flight.insert(key.clone(), tx.clone());
 
-
+            // Execute the future
             let result = future.await;
 
-
+            // Serialize the result for sharing
             let broadcast_result = match &result {
                 Ok(value) => match serde_json::to_vec(value) {
                     Ok(bytes) => Ok(bytes),
@@ -185,16 +197,17 @@ impl RequestDeduplicator {
                 Err(e) => Err(e.clone()),
             };
 
-
+            // Broadcast the result to any waiting subscribers
             let _ = tx.send(broadcast_result);
 
-
+            // Remove from in-flight map
             self.in_flight.remove(&key);
 
             result
         }
     }
 
+    /// Get deduplication statistics
     pub fn stats(&self) -> DeduplicationStats {
         let total = self.total_requests.load(Ordering::Relaxed);
         let deduplicated = self.deduplicated_count.load(Ordering::Relaxed);
@@ -227,6 +240,7 @@ pub struct DeduplicationStats {
     pub in_flight_count: u64,
 }
 
+/// Middleware layer for request deduplication
 #[derive(Clone)]
 pub struct DeduplicationLayer {
     deduplicator: Arc<RequestDeduplicator>,
@@ -249,6 +263,7 @@ impl<S> Layer<S> for DeduplicationLayer {
     }
 }
 
+/// Service that performs request deduplication
 #[derive(Clone)]
 pub struct DeduplicationService<S> {
     inner: S,
@@ -274,7 +289,7 @@ where
         let method = req.method().clone();
         let uri = req.uri().clone();
 
-        
+        // Only deduplicate GET requests
         if method != Method::GET {
             let future = self.inner.call(req);
             return Box::pin(future);
@@ -288,18 +303,18 @@ where
 
             let key = RequestDeduplicator::request_key(&method, &uri);
 
-            
+            // Try to get existing in-flight request
             if let Some(tx) = deduplicator.in_flight.get(&key) {
-                
+                // Request is already in-flight, subscribe to its result
                 deduplicator
                     .deduplicated_count
                     .fetch_add(1, Ordering::Relaxed);
                 let mut rx = tx.subscribe();
 
-                
+                // Wait for the result
                 match rx.recv().await {
                     Ok(Ok(bytes)) => {
-                        
+                        // Reconstruct response from bytes
                         Ok(Response::builder()
                             .status(StatusCode::OK)
                             .header(header::CONTENT_TYPE, "application/json")
@@ -307,31 +322,31 @@ where
                             .unwrap())
                     }
                     Ok(Err(_)) | Err(_) => {
-                        
+                        // If broadcast failed, execute the request normally
                         inner.call(req).await
                     }
                 }
             } else {
-                
+                // No in-flight request, create a new broadcast channel
                 let (tx, _rx) = tokio::sync::broadcast::channel(16);
                 deduplicator.in_flight.insert(key.clone(), tx.clone());
 
-                
+                // Execute the request
                 let response = inner.call(req).await?;
 
-                
+                // Extract response body for broadcasting
                 let (parts, body) = response.into_parts();
                 let bytes = axum::body::to_bytes(body, usize::MAX)
                     .await
                     .unwrap_or_default();
 
-                
+                // Broadcast the result to any waiting subscribers
                 let _ = tx.send(Ok(bytes.to_vec()));
 
-                
+                // Remove from in-flight map
                 deduplicator.in_flight.remove(&key);
 
-                
+                // Reconstruct and return the response
                 Ok(Response::from_parts(parts, axum::body::Body::from(bytes)))
             }
         })
@@ -346,7 +361,7 @@ pub struct ErrorResponse {
 }
 
 impl ErrorResponse {
-    
+    /// Create a new error response with just a message
     pub fn new(error: impl Into<String>) -> Self {
         Self {
             error: error.into(),
@@ -354,7 +369,7 @@ impl ErrorResponse {
         }
     }
 
-    
+    /// Create an error response with a request ID for tracking
     pub fn with_request_id(error: impl Into<String>, request_id: impl Into<String>) -> Self {
         Self {
             error: error.into(),
@@ -605,23 +620,23 @@ fn error_response(status: StatusCode, msg: &str) -> ApiError {
     )
 }
 
-
-
-
-
-
-
-
+/// Convert MurdochError to user-friendly API error with logging
+///
+/// This function:
+/// - Logs the error with full context using tracing
+/// - Returns a user-friendly message (hiding internal details)
+/// - Includes request ID for correlation
+/// - Triggers critical alerts if needed
 #[allow(dead_code)]
 fn handle_error(
     error: crate::error::MurdochError,
     context: crate::error::ErrorContext,
     notification_service: Option<&Arc<crate::notification::NotificationService>>,
 ) -> ApiError {
-    
+    // Log error with full context
     error.log_with_context(&context);
 
-    
+    // Trigger critical alert if needed
     if error.is_critical() {
         if let Some(service) = notification_service {
             if let Some(guild_id) = context.guild_id {
@@ -635,7 +650,7 @@ fn handle_error(
                     link: None,
                 };
 
-                
+                // Fire and forget - don't block on notification
                 let service = service.clone();
                 tokio::spawn(async move {
                     if let Err(e) = service.send(notification).await {
@@ -646,7 +661,7 @@ fn handle_error(
         }
     }
 
-    
+    // Determine HTTP status code
     let status = match &error {
         crate::error::MurdochError::RateLimited { .. } => StatusCode::TOO_MANY_REQUESTS,
         crate::error::MurdochError::OAuth(_) => StatusCode::UNAUTHORIZED,
@@ -691,13 +706,13 @@ fn get_session_id(headers: &HeaderMap) -> Option<String> {
 }
 
 pub fn build_router(state: AppState) -> Router {
-    
+    // Create deduplication layer
     let dedup_layer = DeduplicationLayer::new(state.deduplicator.clone());
 
-    
+    // Create request logging layer
     let logging_layer = RequestLoggingLayer;
 
-    
+    // Create API router with all endpoints
     let api_router = Router::new()
         .route("/api/auth/login", get(auth_login))
         .route("/api/auth/callback", get(auth_callback))
@@ -767,11 +782,11 @@ pub fn build_router(state: AppState) -> Router {
         .layer(dedup_layer)
         .with_state(state);
 
-    
+    // Serve static files from web/ directory with SPA fallback
     let serve_dir = ServeDir::new("web").not_found_service(ServeFile::new("web/index.html"));
 
-    
-    
+    // Combine API routes with static file serving
+    // API routes take precedence, then static files
     api_router.fallback_service(serve_dir)
 }
 
@@ -823,8 +838,8 @@ async fn auth_callback(
 
     tracing::info!("Session created: {}", session.id);
 
-    
-    let is_https = state.dashboard_url.starts_with("https:
+    // Set session cookie (Secure flag only for production HTTPS)
+    let is_https = state.dashboard_url.starts_with("https://");
     let secure_flag = if is_https { "; Secure" } else { "" };
     let cookie = format!(
         "{}={}; Path=/; HttpOnly{}; SameSite=Lax; Max-Age=604800",
@@ -892,12 +907,12 @@ async fn list_servers(
 
     tracing::info!("Found {} admin guilds", guilds.len());
 
-    
+    // Check which guilds have the bot present
     let mut servers: Vec<ServerInfo> = Vec::new();
     for g in guilds {
         let guild_id_u64: u64 = g.id.parse().unwrap_or(0);
 
-        
+        // Check if bot is actually in this guild by trying to fetch guild info
         let bot_present = if let Some(http) = &state.discord_http {
             match http
                 .get_guild(serenity::model::id::GuildId::new(guild_id_u64))
@@ -907,7 +922,7 @@ async fn list_servers(
                 Err(_) => false,
             }
         } else {
-            
+            // Fallback: check if we have any data for this guild
             let guild_id: i64 = guild_id_u64 as i64;
             sqlx::query_scalar::<_, bool>(
                 "SELECT EXISTS(SELECT 1 FROM violations WHERE guild_id = ? LIMIT 1)",
@@ -978,7 +993,7 @@ async fn get_metrics(
         .get_snapshot(guild_id_u64, period)
         .await
         .unwrap_or_else(|_| {
-            
+            // Return default empty snapshot on error
             crate::metrics::MetricsSnapshot {
                 guild_id: guild_id_u64,
                 period: period.to_string(),
@@ -986,7 +1001,7 @@ async fn get_metrics(
             }
         });
 
-    
+    // Build time series data from metrics_hourly table
     let time_filter = match period {
         "hour" => "datetime('now', '-1 hour')",
         "day" => "datetime('now', '-1 day')",
@@ -1010,9 +1025,9 @@ async fn get_metrics(
         .await
         .unwrap_or_default();
 
-    
+    // If metrics_hourly is empty, build time series from violations table
     let time_series: Vec<serde_json::Value> = if time_series_rows.is_empty() {
-        
+        // Fallback: aggregate violations by hour from violations table
         let violations_time_series_sql = format!(
             "SELECT strftime('%Y-%m-%d %H:00:00', timestamp) as timestamp,
                     0 as messages,
@@ -1077,13 +1092,13 @@ async fn get_health(
         .parse()
         .map_err(|_| error_response(StatusCode::BAD_REQUEST, "Invalid guild ID"))?;
 
-    
+    // Get current period metrics (last 24 hours)
     let current_snapshot = state
         .metrics
         .get_snapshot(guild_id_u64, "day")
         .await
         .unwrap_or_else(|_| {
-            
+            // Return default empty snapshot on error
             crate::metrics::MetricsSnapshot {
                 guild_id: guild_id_u64,
                 period: "day".to_string(),
@@ -1091,7 +1106,7 @@ async fn get_health(
             }
         });
 
-    
+    // Get previous period metrics (24-48 hours ago)
     let previous_start = chrono::Utc::now() - chrono::Duration::days(2);
     let previous_counters = state
         .metrics
@@ -1099,7 +1114,7 @@ async fn get_health(
         .await
         .unwrap_or_default();
 
-    
+    // Query action distribution from violations table FIRST to get total_actions count
     let action_rows = sqlx::query(
         "SELECT action_taken, COUNT(*) as count
          FROM violations
@@ -1119,8 +1134,8 @@ async fn get_health(
         let action: String = row.get("action_taken");
         let count: i64 = row.get("count");
 
-        
-        
+        // Normalize action names to match expected keys
+        // Database has: "Warning issued", "10-minute timeout", "1-hour timeout", "Kicked from server", "Permanently banned"
         let normalized_action = if action.to_lowercase().contains("warning") {
             "warning"
         } else if action.to_lowercase().contains("timeout") {
@@ -1139,21 +1154,21 @@ async fn get_health(
         total_actions += count as u64;
     }
 
-    
-    
+    // Calculate violation rate per 1000 messages
+    // When no message tracking available, estimate based on typical server activity
     let violation_rate = if current_snapshot.messages_processed > 0 {
         (current_snapshot.violations_total as f64 / current_snapshot.messages_processed as f64)
             * 1000.0
     } else if total_actions > 0 {
-        
-        
-        let estimated_messages = 2400.0; 
+        // Fallback: use total_actions from the database when in-memory counter is 0
+        // This happens after bot restart. Estimate ~100 messages per hour baseline.
+        let estimated_messages = 2400.0; // ~100 msgs/hour * 24 hours
         (total_actions as f64 / estimated_messages) * 1000.0
     } else {
         0.0
     };
 
-    
+    // Calculate action distribution percentages
     let action_distribution = if total_actions > 0 {
         ActionDistribution {
             warnings_pct: (*action_counts.get("warning").unwrap_or(&0) as f64
@@ -1171,7 +1186,7 @@ async fn get_health(
         ActionDistribution::default()
     };
 
-    
+    // Calculate escalation rate (kicks + bans / total actions)
     let escalation_rate = if total_actions > 0 {
         (action_counts.get("kick").unwrap_or(&0) + action_counts.get("ban").unwrap_or(&0)) as f64
             / total_actions as f64
@@ -1179,19 +1194,19 @@ async fn get_health(
         0.0
     };
 
-    
+    // Use the higher of snapshot violations or direct DB count for health calculation
     let actual_violations = std::cmp::max(current_snapshot.violations_total, total_actions);
 
-    
+    // Calculate health score - if no violations, return perfect score
     let health_score = if actual_violations == 0 {
         100
     } else {
-        
+        // Recalculate violation rate using actual violations if needed
         let effective_violation_rate = if current_snapshot.messages_processed > 0 {
             (actual_violations as f64 / current_snapshot.messages_processed as f64) * 1000.0
         } else {
-            
-            
+            // If no message count, use a default rate based on violation count
+            // Assume ~100 messages per violation as a baseline
             actual_violations as f64 * 10.0
         };
         calculate_health_score(
@@ -1201,7 +1216,7 @@ async fn get_health(
         )
     };
 
-    
+    // Calculate previous period violation rate for trend
     let previous_violation_rate = if previous_counters.messages_processed > 0 {
         (previous_counters.total_violations() as f64 / previous_counters.messages_processed as f64)
             * 1000.0
@@ -1209,8 +1224,8 @@ async fn get_health(
         0.0
     };
 
-    
-    let previous_escalation_rate = 0.0; 
+    // Calculate previous health score for trend
+    let previous_escalation_rate = 0.0; // Simplified - would need to query previous actions
     let previous_health_score = if previous_counters.total_violations() == 0 {
         100
     } else {
@@ -1221,7 +1236,7 @@ async fn get_health(
         )
     };
 
-    
+    // Calculate trend indicators
     let messages_change_pct = if previous_counters.messages_processed > 0 {
         ((current_snapshot.messages_processed as f64 - previous_counters.messages_processed as f64)
             / previous_counters.messages_processed as f64)
@@ -1246,10 +1261,10 @@ async fn get_health(
         health_change,
     };
 
-    
+    // Check if warning flag should be set
     let warning = health_score < 70;
 
-    
+    // Check if we have limited data (no message tracking or less than 10 messages processed)
     let limited_data = current_snapshot.messages_processed < 10;
 
     Ok(Json(HealthMetrics {
@@ -1316,7 +1331,7 @@ async fn update_rules(
         .create_audit_log(guild_id_u64, &session.user_id, "rules_updated", None)
         .await;
 
-    
+    // Broadcast config update event to WebSocket clients
     let event = crate::websocket::WsEvent::ConfigUpdate(crate::websocket::ConfigUpdate {
         guild_id: guild_id.clone(),
         updated_by: session.username.clone(),
@@ -1352,7 +1367,7 @@ async fn delete_rules(
         .create_audit_log(guild_id_u64, &session.user_id, "rules_cleared", None)
         .await;
 
-    
+    // Broadcast config update event to WebSocket clients
     let event = crate::websocket::WsEvent::ConfigUpdate(crate::websocket::ConfigUpdate {
         guild_id: guild_id.clone(),
         updated_by: session.username.clone(),
@@ -1449,7 +1464,7 @@ async fn update_config(
         .create_audit_log(guild_id_u64, &session.user_id, "config_updated", None)
         .await;
 
-    
+    // Broadcast config update event to WebSocket clients
     let mut changes = Vec::new();
     if req.severity_threshold.is_some() {
         changes.push("severity_threshold".to_string());
@@ -1523,7 +1538,7 @@ async fn get_user_warnings(
         .parse()
         .map_err(|_| error_response(StatusCode::BAD_REQUEST, "Invalid user ID"))?;
 
-    
+    // Get current warning state
     let warning = state
         .warning_system
         .get_warning(user_id_u64, guild_id_u64)
@@ -1535,7 +1550,7 @@ async fn get_user_warnings(
             )
         })?;
 
-    
+    // Get violation history
     let violations = state
         .warning_system
         .get_violations(user_id_u64, guild_id_u64)
@@ -1664,7 +1679,7 @@ async fn get_violations(
     let per_page = query.per_page.unwrap_or(50).clamp(1, 100);
     let offset = (page - 1) * per_page;
 
-    
+    // Build query with filters
     let mut sql = String::from(
         "SELECT id, user_id, guild_id, message_id, reason, severity, detection_type, action_taken, timestamp
          FROM violations WHERE guild_id = ?"
@@ -1688,7 +1703,7 @@ async fn get_violations(
 
     sql.push_str(" ORDER BY timestamp DESC");
 
-    
+    // Get total count
     let count_sql = sql.replace(
         "SELECT id, user_id, guild_id, message_id, reason, severity, detection_type, action_taken, timestamp",
         "SELECT COUNT(*)"
@@ -1715,7 +1730,7 @@ async fn get_violations(
         )
     })? as u64;
 
-    
+    // Get paginated results
     sql.push_str(&format!(" LIMIT {} OFFSET {}", per_page, offset));
 
     let mut data_query = sqlx::query(&sql).bind(guild_id_u64 as i64);
@@ -1739,7 +1754,7 @@ async fn get_violations(
         )
     })?;
 
-    
+    // Extract user IDs for batch fetching
     let user_ids: Vec<u64> = rows
         .iter()
         .map(|row| {
@@ -1748,7 +1763,7 @@ async fn get_violations(
         })
         .collect();
 
-    
+    // Batch fetch user information
     let user_info_map = state
         .user_service
         .get_users_batch(user_ids)
@@ -1805,19 +1820,19 @@ async fn create_export(
         .parse()
         .map_err(|_| error_response(StatusCode::BAD_REQUEST, "Invalid user ID"))?;
 
-    
+    // Parse export type
     let export_type = req
         .export_type
         .parse()
         .map_err(|e: String| error_response(StatusCode::BAD_REQUEST, &e))?;
 
-    
+    // Parse format
     let format = req
         .format
         .parse()
         .map_err(|e: String| error_response(StatusCode::BAD_REQUEST, &e))?;
 
-    
+    // Perform export
     let result = state
         .export_service
         .export(
@@ -1832,7 +1847,7 @@ async fn create_export(
             error_response(StatusCode::INTERNAL_SERVER_ERROR, "Export failed")
         })?;
 
-    
+    // Generate download URL
     let download_url = format!(
         "/api/servers/{}/export/download/{}",
         guild_id, result.file_path
@@ -1886,7 +1901,7 @@ async fn get_top_offenders(
         .parse()
         .map_err(|_| error_response(StatusCode::BAD_REQUEST, "Invalid guild ID"))?;
 
-    
+    // Query violations grouped by user, sorted by count descending, limited to 10
     let top_users_rows = sqlx::query(
         "SELECT user_id, COUNT(*) as violation_count, MAX(timestamp) as last_violation
          FROM violations
@@ -1900,7 +1915,7 @@ async fn get_top_offenders(
     .await
     .unwrap_or_default();
 
-    
+    // Build top users list with warning levels
     let mut top_users = Vec::new();
     let mut user_ids_to_fetch = Vec::new();
 
@@ -1910,7 +1925,7 @@ async fn get_top_offenders(
         user_ids_to_fetch.push(user_id as u64);
     }
 
-    
+    // Batch fetch user information
     let user_info_map = state
         .user_service
         .get_users_batch(user_ids_to_fetch)
@@ -1926,13 +1941,13 @@ async fn get_top_offenders(
         let violation_count: i64 = row.get("violation_count");
         let last_violation: String = row.get("last_violation");
 
-        
+        // Get warning level for this user
         let warning = state
             .warning_system
             .get_warning(user_id as u64, guild_id_u64)
             .await
             .unwrap_or_else(|_| {
-                
+                // Return default warning on error
                 crate::warnings::UserWarning {
                     user_id: user_id as u64,
                     guild_id: guild_id_u64,
@@ -1953,7 +1968,7 @@ async fn get_top_offenders(
         });
     }
 
-    
+    // Calculate violation distribution (how many users have 1, 2, 3+ violations)
     let distribution_rows = sqlx::query(
         "SELECT violation_count, COUNT(*) as user_count
          FROM (
@@ -1978,8 +1993,8 @@ async fn get_top_offenders(
         violation_distribution.insert(violation_count as u32, user_count as u32);
     }
 
-    
-    
+    // Calculate percentage of moderated users
+    // Total unique users with violations
     let moderated_users: i64 =
         sqlx::query_scalar("SELECT COUNT(DISTINCT user_id) FROM violations WHERE guild_id = ?")
             .bind(guild_id_u64 as i64)
@@ -1987,12 +2002,12 @@ async fn get_top_offenders(
             .await
             .unwrap_or(0);
 
-    
-    
-    
-    
-    
-    
+    // For percentage calculation, we need total users in the server
+    // Since we don't track all server members, we'll use a simplified approach:
+    // percentage = (moderated_users / total_users_seen) * 100
+    // For now, we'll just report the count and let the frontend handle the percentage
+    // based on server member count from Discord API
+    // As a fallback, we can estimate based on message authors
     let total_users_seen: i64 = sqlx::query_scalar(
         "SELECT COUNT(DISTINCT user_id) FROM violations WHERE guild_id = ?
          UNION
@@ -2029,17 +2044,17 @@ async fn get_rule_effectiveness(
         .parse()
         .map_err(|_| error_response(StatusCode::BAD_REQUEST, "Invalid guild ID"))?;
 
-    
+    // Parse time period filter
     let period = query.period.as_deref().unwrap_or("week");
     let time_filter = match period {
         "hour" => "datetime('now', '-1 hour')",
         "day" => "datetime('now', '-1 day')",
         "week" => "datetime('now', '-7 days')",
         "month" => "datetime('now', '-30 days')",
-        _ => "datetime('now', '-7 days')", 
+        _ => "datetime('now', '-7 days')", // default to week
     };
 
-    
+    // Query violations grouped by rule (reason field), with severity distribution
     let sql = format!(
         "SELECT reason as rule_name, 
                 COUNT(*) as violation_count,
@@ -2060,7 +2075,7 @@ async fn get_rule_effectiveness(
         .await
         .unwrap_or_default();
 
-    
+    // Build top rules list with severity distribution
     let mut top_rules = Vec::new();
     let mut total_rule_violations = 0u64;
 
@@ -2103,7 +2118,7 @@ async fn get_temporal_analytics(
         .parse()
         .map_err(|_| error_response(StatusCode::BAD_REQUEST, "Invalid guild ID"))?;
 
-    
+    // Query all violations with timestamps and user_ids for heatmap generation and major events
     let rows = sqlx::query(
         "SELECT timestamp, user_id FROM violations WHERE guild_id = ? ORDER BY timestamp ASC",
     )
@@ -2112,7 +2127,7 @@ async fn get_temporal_analytics(
     .await
     .unwrap_or_default();
 
-    
+    // Parse timestamps and build heatmap
     let mut heatmap_data: std::collections::HashMap<(u8, u8), u32> =
         std::collections::HashMap::new();
     let mut timestamps_with_users: Vec<(chrono::DateTime<chrono::Utc>, u64)> = Vec::new();
@@ -2132,14 +2147,14 @@ async fn get_temporal_analytics(
 
         timestamps_with_users.push((timestamp, user_id as u64));
 
-        
+        // Extract day of week (0 = Sunday, 6 = Saturday) and hour (0-23)
         let day_of_week = timestamp.weekday().num_days_from_sunday() as u8;
         let hour = timestamp.hour() as u8;
 
         *heatmap_data.entry((day_of_week, hour)).or_insert(0) += 1;
     }
 
-    
+    // Build heatmap cells
     let mut heatmap: Vec<HeatmapCell> = heatmap_data
         .into_iter()
         .map(|((day_of_week, hour), violation_count)| HeatmapCell {
@@ -2149,10 +2164,10 @@ async fn get_temporal_analytics(
         })
         .collect();
 
-    
+    // Sort heatmap by day and hour for consistent output
     heatmap.sort_by_key(|cell| (cell.day_of_week, cell.hour));
 
-    
+    // Identify peak times (top 5 cells with highest violation counts)
     let mut peak_times: Vec<PeakTime> = heatmap
         .iter()
         .map(|cell| PeakTime {
@@ -2165,7 +2180,7 @@ async fn get_temporal_analytics(
     peak_times.sort_by(|a, b| b.violation_count.cmp(&a.violation_count));
     peak_times.truncate(5);
 
-    
+    // Detect major moderation events (10+ violations within 5 minutes)
     let mut major_events: Vec<ModerationEvent> = Vec::new();
 
     if !timestamps_with_users.is_empty() {
@@ -2174,7 +2189,7 @@ async fn get_temporal_analytics(
             let window_start = timestamps_with_users[i].0;
             let window_end = window_start + chrono::Duration::minutes(5);
 
-            
+            // Collect violations and user IDs in this 5-minute window
             let mut count = 0;
             let mut event_user_ids = Vec::new();
             let mut j = i;
@@ -2184,9 +2199,9 @@ async fn get_temporal_analytics(
                 j += 1;
             }
 
-            
+            // If 10+ violations, record as major event with user info
             if count >= 10 {
-                
+                // Get unique user IDs
                 let unique_user_ids: Vec<u64> = {
                     let mut ids = event_user_ids.clone();
                     ids.sort_unstable();
@@ -2194,7 +2209,7 @@ async fn get_temporal_analytics(
                     ids
                 };
 
-                
+                // Batch fetch user information for this event
                 let user_info_map = state
                     .user_service
                     .get_users_batch(unique_user_ids.clone())
@@ -2224,7 +2239,7 @@ async fn get_temporal_analytics(
                     },
                 });
 
-                
+                // Skip ahead to avoid overlapping events
                 i = j;
             } else {
                 i += 1;
@@ -2232,7 +2247,7 @@ async fn get_temporal_analytics(
         }
     }
 
-    
+    // Calculate average violations per hour
     let avg_violations_per_hour = if !timestamps_with_users.is_empty() {
         let earliest = &timestamps_with_users.first().unwrap().0;
         let latest = &timestamps_with_users.last().unwrap().0;
@@ -2264,7 +2279,7 @@ async fn get_session(
         .map_err(|_| error_response(StatusCode::INTERNAL_SERVER_ERROR, "Session lookup failed"))?
         .ok_or_else(|| error_response(StatusCode::UNAUTHORIZED, "Session expired"))?;
 
-    
+    // Refresh tokens if they are expired or will expire soon
     if crate::session::SessionManager::tokens_need_refresh(&session) {
         tracing::info!("Refreshing OAuth tokens for session {}", session.id);
         let new_tokens = state
@@ -2288,7 +2303,7 @@ async fn get_session(
                 )
             })?;
 
-        
+        // Update local session copy with new token values
         session.access_token = new_tokens.access_token;
         session.refresh_token = new_tokens.refresh_token;
         session.token_expires_at =
@@ -2325,13 +2340,13 @@ async fn get_deduplication_stats(State(state): State<AppState>) -> Json<Deduplic
     Json(state.deduplicator.stats())
 }
 
-
+/// WebSocket endpoint handler
 async fn websocket_handler(
     ws: axum::extract::WebSocketUpgrade,
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    
+    // Authenticate the WebSocket connection using session cookie
     let session = get_session(&state, &headers).await?;
 
     tracing::info!(
@@ -2339,7 +2354,7 @@ async fn websocket_handler(
         session.username
     );
 
-    
+    // Upgrade the connection to WebSocket
     Ok(ws.on_upgrade(move |socket| async move {
         let manager = state.websocket_manager.clone();
         if let Err(e) = manager.handle_connection(socket, session).await {
@@ -2348,44 +2363,44 @@ async fn websocket_handler(
     }))
 }
 
-
-
+/// Calculate server health score from violation rate, response time, and escalation rate.
+/// Returns a score between 0 and 100.
 fn calculate_health_score(
     violation_rate: f64,
     avg_response_time_ms: u64,
     escalation_rate: f64,
 ) -> u8 {
-    
+    // Start with perfect score
     let mut score = 100.0;
 
-    
-    
-    
-    
+    // Penalize high violation rate (violations per 1000 messages)
+    // 0-5 violations per 1000: no penalty
+    // 5-20 violations per 1000: linear penalty up to -30 points
+    // 20+ violations per 1000: -30 points
     if violation_rate > 5.0 {
         let rate_penalty = ((violation_rate - 5.0) / 15.0).min(1.0) * 30.0;
         score -= rate_penalty;
     }
 
-    
-    
-    
-    
+    // Penalize slow response time
+    // 0-100ms: no penalty
+    // 100-1000ms: linear penalty up to -20 points
+    // 1000+ms: -20 points
     if avg_response_time_ms > 100 {
         let time_penalty = ((avg_response_time_ms as f64 - 100.0) / 900.0).min(1.0) * 20.0;
         score -= time_penalty;
     }
 
-    
-    
-    
-    
+    // Penalize high escalation rate (percentage of violations leading to kicks/bans)
+    // 0-10%: no penalty
+    // 10-50%: linear penalty up to -50 points
+    // 50%+: -50 points
     if escalation_rate > 0.1 {
         let escalation_penalty = ((escalation_rate - 0.1) / 0.4).min(1.0) * 50.0;
         score -= escalation_penalty;
     }
 
-    
+    // Clamp to 0-100 range
     score.clamp(0.0, 100.0) as u8
 }
 
@@ -2432,44 +2447,44 @@ mod tests {
 
     #[test]
     fn health_score_perfect_conditions() {
-        
+        // Perfect conditions: low violation rate, fast response, low escalation
         let score = super::calculate_health_score(2.0, 50, 0.05);
         assert_eq!(score, 100);
     }
 
     #[test]
     fn health_score_high_violation_rate() {
-        
+        // High violation rate should reduce score
         let score = super::calculate_health_score(25.0, 50, 0.05);
         assert!(score < 100);
-        assert!(score >= 70); 
+        assert!(score >= 70); // Should still be above warning threshold
     }
 
     #[test]
     fn health_score_slow_response() {
-        
+        // Slow response time should reduce score
         let score = super::calculate_health_score(2.0, 1500, 0.05);
         assert!(score < 100);
-        assert!(score >= 80); 
+        assert!(score >= 80); // Response time penalty is smaller
     }
 
     #[test]
     fn health_score_high_escalation() {
-        
+        // High escalation rate should significantly reduce score
         let score = super::calculate_health_score(2.0, 50, 0.6);
-        assert!(score < 70); 
+        assert!(score < 70); // Should trigger warning
     }
 
     #[test]
     fn health_score_all_bad() {
-        
+        // All bad conditions
         let score = super::calculate_health_score(30.0, 2000, 0.8);
         assert!(score < 50);
     }
 
     #[test]
     fn health_score_bounds() {
-        
+        // Verify score is always between 0 and 100
         let score1 = super::calculate_health_score(0.0, 0, 0.0);
         assert!(score1 <= 100);
 
@@ -2501,9 +2516,9 @@ mod tests {
             ],
             violation_distribution: {
                 let mut map = HashMap::new();
-                map.insert(1, 10); 
-                map.insert(2, 5); 
-                map.insert(3, 2); 
+                map.insert(1, 10); // 10 users with 1 violation
+                map.insert(2, 5); // 5 users with 2 violations
+                map.insert(3, 2); // 2 users with 3 violations
                 map
             },
             moderated_users_pct: 15.5,
@@ -2565,7 +2580,7 @@ mod tests {
         let db = Database::in_memory().await.expect("should create db");
         let guild_id = 12345u64;
 
-        
+        // Create test violations with different rules
         let test_violations = vec![
             ("No spam", "high", 15),
             ("No spam", "medium", 10),
@@ -2601,7 +2616,7 @@ mod tests {
             }
         }
 
-        
+        // Query rule effectiveness (top 5)
         let sql = "SELECT reason as rule_name, 
                           COUNT(*) as violation_count,
                           SUM(CASE WHEN severity = 'high' THEN 1 ELSE 0 END) as high_count,
@@ -2619,23 +2634,23 @@ mod tests {
             .await
             .expect("should fetch rule effectiveness");
 
-        
+        // Verify results
         assert_eq!(rows.len(), 5, "Should return top 5 rules");
 
-        
+        // Verify first rule is "No spam" with 30 violations
         use sqlx::Row;
         let first_rule: String = rows[0].get("rule_name");
         let first_count: i64 = rows[0].get("violation_count");
         assert_eq!(first_rule, "No spam");
         assert_eq!(first_count, 30);
 
-        
+        // Verify second rule is "No harassment" with 25 violations
         let second_rule: String = rows[1].get("rule_name");
         let second_count: i64 = rows[1].get("violation_count");
         assert_eq!(second_rule, "No harassment");
         assert_eq!(second_count, 25);
 
-        
+        // Verify severity distribution for "No spam"
         let high_count: i64 = rows[0].get("high_count");
         let medium_count: i64 = rows[0].get("medium_count");
         let low_count: i64 = rows[0].get("low_count");
@@ -2651,12 +2666,12 @@ mod tests {
         let db = Database::in_memory().await.expect("should create db");
         let guild_id = 99999u64;
 
-        
+        // Create violations at different times
         let now = chrono::Utc::now();
         let two_days_ago = now - chrono::Duration::days(2);
         let one_month_ago = now - chrono::Duration::days(30);
 
-        
+        // Recent violations (within 1 day)
         for i in 0..10 {
             let _ = sqlx::query(
                 "INSERT INTO violations (id, user_id, guild_id, message_id, reason, severity, detection_type, action_taken, timestamp)
@@ -2675,7 +2690,7 @@ mod tests {
             .await;
         }
 
-        
+        // Older violations (2 days ago)
         for i in 0..5 {
             let _ = sqlx::query(
                 "INSERT INTO violations (id, user_id, guild_id, message_id, reason, severity, detection_type, action_taken, timestamp)
@@ -2694,7 +2709,7 @@ mod tests {
             .await;
         }
 
-        
+        // Very old violations (1 month ago)
         for i in 0..3 {
             let _ = sqlx::query(
                 "INSERT INTO violations (id, user_id, guild_id, message_id, reason, severity, detection_type, action_taken, timestamp)
@@ -2713,7 +2728,7 @@ mod tests {
             .await;
         }
 
-        
+        // Test day filter (should only get recent violations)
         let sql_day = "SELECT reason as rule_name, COUNT(*) as violation_count
                        FROM violations
                        WHERE guild_id = ? AND timestamp >= datetime('now', '-1 day')
@@ -2733,7 +2748,7 @@ mod tests {
         assert_eq!(rule_name, "Recent rule");
         assert_eq!(count, 10);
 
-        
+        // Test week filter (should get recent + 2 days ago)
         let sql_week = "SELECT reason as rule_name, COUNT(*) as violation_count
                         FROM violations
                         WHERE guild_id = ? AND timestamp >= datetime('now', '-7 days')
@@ -2765,10 +2780,10 @@ mod tests {
         let db = Database::in_memory().await.expect("should create db");
         let guild_id = 11111u64;
 
-        
+        // Create violations at specific times to test heatmap
         let base_time = chrono::Utc::now();
 
-        
+        // Create violations on Monday (day 1) at hour 10
         for i in 0..5 {
             let timestamp = base_time
                 .with_hour(10)
@@ -2792,7 +2807,7 @@ mod tests {
             .await;
         }
 
-        
+        // Create violations on Tuesday (day 2) at hour 14
         for i in 0..3 {
             let timestamp = base_time
                 .with_hour(14)
@@ -2816,7 +2831,7 @@ mod tests {
             .await;
         }
 
-        
+        // Query violations for heatmap
         let rows = sqlx::query(
             "SELECT timestamp FROM violations WHERE guild_id = ? ORDER BY timestamp ASC",
         )
@@ -2825,7 +2840,7 @@ mod tests {
         .await
         .expect("should fetch violations");
 
-        
+        // Build heatmap
         let mut heatmap_data: std::collections::HashMap<(u8, u8), u32> =
             std::collections::HashMap::new();
 
@@ -2842,13 +2857,13 @@ mod tests {
             *heatmap_data.entry((day_of_week, hour)).or_insert(0) += 1;
         }
 
-        
+        // Verify heatmap contains expected data
         assert!(
             !heatmap_data.is_empty(),
             "Heatmap should contain at least one cell"
         );
 
-        
+        // Verify we have the expected counts
         let total_violations: u32 = heatmap_data.values().sum();
         assert_eq!(total_violations, 8, "Should have 8 total violations");
     }
@@ -2860,11 +2875,11 @@ mod tests {
         let db = Database::in_memory().await.expect("should create db");
         let guild_id = 22222u64;
 
-        
+        // Create a major event: 15 violations within 5 minutes
         let base_time = chrono::Utc::now();
 
         for i in 0..15 {
-            let timestamp = base_time + chrono::Duration::minutes(i / 5); 
+            let timestamp = base_time + chrono::Duration::minutes(i / 5); // Spread over 3 minutes
             let _ = sqlx::query(
                 "INSERT INTO violations (id, user_id, guild_id, message_id, reason, severity, detection_type, action_taken, timestamp)
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -2882,7 +2897,7 @@ mod tests {
             .await;
         }
 
-        
+        // Query violations and detect major events
         let rows = sqlx::query(
             "SELECT timestamp FROM violations WHERE guild_id = ? ORDER BY timestamp ASC",
         )
@@ -2901,7 +2916,7 @@ mod tests {
             timestamps.push(timestamp);
         }
 
-        
+        // Detect major events
         let mut major_events = Vec::new();
         let mut i = 0;
         while i < timestamps.len() {
@@ -2923,7 +2938,7 @@ mod tests {
             }
         }
 
-        
+        // Verify major event was detected
         assert!(
             !major_events.is_empty(),
             "Should detect at least one major event"
@@ -2941,10 +2956,10 @@ mod tests {
         let db = Database::in_memory().await.expect("should create db");
         let guild_id = 33333u64;
 
-        
+        // Create violations spread over 2 hours
         let base_time = chrono::Utc::now();
 
-        
+        // 10 violations in first hour
         for i in 0..10 {
             let timestamp = base_time + chrono::Duration::minutes(i * 5);
             let _ = sqlx::query(
@@ -2964,7 +2979,7 @@ mod tests {
             .await;
         }
 
-        
+        // 10 violations in second hour
         for i in 0..10 {
             let timestamp =
                 base_time + chrono::Duration::hours(1) + chrono::Duration::minutes(i * 5);
@@ -2985,7 +3000,7 @@ mod tests {
             .await;
         }
 
-        
+        // Query violations and calculate average
         let rows = sqlx::query(
             "SELECT timestamp FROM violations WHERE guild_id = ? ORDER BY timestamp ASC",
         )
@@ -3004,7 +3019,7 @@ mod tests {
             timestamps.push(timestamp);
         }
 
-        
+        // Calculate average violations per hour
         let avg_violations_per_hour = if !timestamps.is_empty() {
             let earliest = timestamps.first().unwrap();
             let latest = timestamps.last().unwrap();
@@ -3014,8 +3029,8 @@ mod tests {
             0.0
         };
 
-        
-        
+        // Should be approximately 20 violations / 1 hour = 20 violations per hour
+        // (allowing for some variance due to timing)
         assert!(
             avg_violations_per_hour >= 10.0,
             "Average should be at least 10 violations per hour, got {}",
@@ -3027,7 +3042,7 @@ mod tests {
     fn request_deduplicator_stats() {
         let deduplicator = super::RequestDeduplicator::new();
 
-        
+        // Initial stats should be zero
         let stats = deduplicator.stats();
         assert_eq!(stats.total_requests, 0);
         assert_eq!(stats.deduplicated_requests, 0);
@@ -3039,23 +3054,23 @@ mod tests {
     fn request_key_generation() {
         use axum::http::{Method, Uri};
 
-        
+        // Same method and path should generate same key
         let uri1: Uri = "/api/test?foo=bar".parse().unwrap();
         let uri2: Uri = "/api/test?foo=bar".parse().unwrap();
         let key1 = super::RequestDeduplicator::request_key(&Method::GET, &uri1);
         let key2 = super::RequestDeduplicator::request_key(&Method::GET, &uri2);
         assert_eq!(key1, key2);
 
-        
+        // Different paths should generate different keys
         let uri3: Uri = "/api/other?foo=bar".parse().unwrap();
         let key3 = super::RequestDeduplicator::request_key(&Method::GET, &uri3);
         assert_ne!(key1, key3);
 
-        
+        // Different methods should generate different keys
         let key4 = super::RequestDeduplicator::request_key(&Method::POST, &uri1);
         assert_ne!(key1, key4);
 
-        
+        // Different query params should generate different keys
         let uri5: Uri = "/api/test?foo=baz".parse().unwrap();
         let key5 = super::RequestDeduplicator::request_key(&Method::GET, &uri5);
         assert_ne!(key1, key5);
@@ -3065,7 +3080,7 @@ mod tests {
     async fn deduplication_stats_tracking() {
         let deduplicator = super::RequestDeduplicator::new();
 
-        
+        // Simulate some requests
         deduplicator
             .total_requests
             .fetch_add(10, std::sync::atomic::Ordering::Relaxed);
@@ -3085,7 +3100,7 @@ mod property_tests {
     use crate::database::Database;
     use proptest::prelude::*;
 
-    
+    /// Helper to create test violations in the database
     async fn create_test_violations(db: &Database, guild_id: u64, count: usize) {
         for i in 0..count {
             let _ = sqlx::query(
@@ -3109,11 +3124,11 @@ mod property_tests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(100))]
 
-        
-        
-        
-        
-        
+        /// **Feature: web-dashboard, Property 5: Pagination Correctness**
+        /// **Validates: Requirements 4.1**
+        ///
+        /// For any paginated violations query, the number of returned items SHALL not exceed
+        /// the requested page size, and the total count SHALL be accurate.
         #[test]
         fn prop_pagination_correctness(
             total_violations in 0usize..200,
@@ -3125,10 +3140,10 @@ mod property_tests {
                 let db = Database::in_memory().await.expect("should create db");
                 let guild_id = 12345u64;
 
-                
+                // Create test violations
                 create_test_violations(&db, guild_id, total_violations).await;
 
-                
+                // Calculate expected values
                 let offset = (page - 1) * per_page;
                 let expected_count = if offset >= total_violations as u32 {
                     0
@@ -3136,7 +3151,7 @@ mod property_tests {
                     std::cmp::min(per_page, (total_violations as u32) - offset)
                 };
 
-                
+                // Query violations with pagination
                 let sql = format!(
                     "SELECT id, user_id, guild_id, message_id, reason, severity, detection_type, action_taken, timestamp
                      FROM violations WHERE guild_id = ? ORDER BY timestamp DESC LIMIT {} OFFSET {}",
@@ -3149,7 +3164,7 @@ mod property_tests {
                     .await
                     .expect("should fetch violations");
 
-                
+                // Verify pagination correctness
                 prop_assert!(
                     rows.len() <= per_page as usize,
                     "Returned {} items, but per_page is {}",
@@ -3165,7 +3180,7 @@ mod property_tests {
                     rows.len()
                 );
 
-                
+                // Verify total count
                 let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM violations WHERE guild_id = ?")
                     .bind(guild_id as i64)
                     .fetch_one(db.pool())
@@ -3182,7 +3197,7 @@ mod property_tests {
             }).expect("property test should pass")
         }
 
-        
+        /// Test that pagination doesn't skip or duplicate items
         #[test]
         fn prop_pagination_no_gaps(
             total_violations in 10usize..100,
@@ -3193,10 +3208,10 @@ mod property_tests {
                 let db = Database::in_memory().await.expect("should create db");
                 let guild_id = 99999u64;
 
-                
+                // Create test violations
                 create_test_violations(&db, guild_id, total_violations).await;
 
-                
+                // Fetch all pages
                 let mut all_ids = Vec::new();
                 let mut page = 1u32;
                 loop {
@@ -3223,7 +3238,7 @@ mod property_tests {
                     page += 1;
                 }
 
-                
+                // Verify no duplicates
                 let unique_ids: std::collections::HashSet<_> = all_ids.iter().collect();
                 prop_assert_eq!(
                     all_ids.len(),
@@ -3231,7 +3246,7 @@ mod property_tests {
                     "Pagination should not duplicate items"
                 );
 
-                
+                // Verify we got all items
                 prop_assert_eq!(
                     all_ids.len(),
                     total_violations,
@@ -3242,11 +3257,11 @@ mod property_tests {
             }).expect("property test should pass")
         }
 
-        
-        
-        
-        
-        
+        /// **Feature: web-dashboard, Property 6: Violation Filtering Correctness**
+        /// **Validates: Requirements 4.3, 4.4, 4.5**
+        ///
+        /// For any violations query with filters (severity, detection type, or user),
+        /// all returned violations SHALL match the specified filter criteria.
         #[test]
         fn prop_violation_filtering_correctness(
             total_violations in 20usize..100,
@@ -3257,13 +3272,13 @@ mod property_tests {
                 let db = Database::in_memory().await.expect("should create db");
                 let guild_id = 77777u64;
 
-                
+                // Create test violations with known patterns
                 create_test_violations(&db, guild_id, total_violations).await;
 
-                
+                // Test different filter types
                 match filter_type {
                     0 => {
-                        
+                        // Test severity filter
                         for severity in &["high", "medium", "low"] {
                             let rows = sqlx::query(
                                 "SELECT id, severity FROM violations WHERE guild_id = ? AND severity = ?"
@@ -3274,7 +3289,7 @@ mod property_tests {
                             .await
                             .expect("should fetch filtered violations");
 
-                            
+                            // Verify all returned violations match the filter
                             for row in &rows {
                                 use sqlx::Row;
                                 let row_severity: String = row.get("severity");
@@ -3285,8 +3300,8 @@ mod property_tests {
                                 );
                             }
 
-                            
-                            
+                            // Verify we got the expected count
+                            // Based on create_test_violations: i % 3 == 0 -> high, i % 3 == 1 -> medium, else -> low
                             let expected_count = match *severity {
                                 "high" => (0..total_violations).filter(|i| i % 3 == 0).count(),
                                 "medium" => (0..total_violations).filter(|i| i % 3 == 1).count(),
@@ -3302,7 +3317,7 @@ mod property_tests {
                         }
                     }
                     1 => {
-                        
+                        // Test detection_type filter
                         for detection_type in &["regex", "ai"] {
                             let rows = sqlx::query(
                                 "SELECT id, detection_type FROM violations WHERE guild_id = ? AND detection_type = ?"
@@ -3313,7 +3328,7 @@ mod property_tests {
                             .await
                             .expect("should fetch filtered violations");
 
-                            
+                            // Verify all returned violations match the filter
                             for row in &rows {
                                 use sqlx::Row;
                                 let row_detection: String = row.get("detection_type");
@@ -3324,8 +3339,8 @@ mod property_tests {
                                 );
                             }
 
-                            
-                            
+                            // Verify we got the expected count
+                            // Based on create_test_violations: i % 2 == 0 -> regex, else -> ai
                             let expected_count = match *detection_type {
                                 "regex" => (0..total_violations).filter(|i| i % 2 == 0).count(),
                                 "ai" => (0..total_violations).filter(|i| i % 2 == 1).count(),
@@ -3340,8 +3355,8 @@ mod property_tests {
                         }
                     }
                     2 => {
-                        
-                        let test_user_id = 1005i64; 
+                        // Test user_id filter
+                        let test_user_id = 1005i64; // This corresponds to i=5 in create_test_violations
                         let rows = sqlx::query(
                             "SELECT id, user_id FROM violations WHERE guild_id = ? AND user_id = ?"
                         )
@@ -3351,7 +3366,7 @@ mod property_tests {
                         .await
                         .expect("should fetch filtered violations");
 
-                        
+                        // Verify all returned violations match the filter
                         for row in &rows {
                             use sqlx::Row;
                             let row_user_id: i64 = row.get("user_id");
@@ -3362,7 +3377,7 @@ mod property_tests {
                             );
                         }
 
-                        
+                        // Should return exactly 1 violation (user 1005 only appears once)
                         if total_violations > 5 {
                             prop_assert_eq!(
                                 rows.len(),
@@ -3378,7 +3393,7 @@ mod property_tests {
             }).expect("property test should pass")
         }
 
-        
+        /// Test combined filters
         #[test]
         fn prop_violation_combined_filters(
             total_violations in 30usize..100,
@@ -3388,10 +3403,10 @@ mod property_tests {
                 let db = Database::in_memory().await.expect("should create db");
                 let guild_id = 88888u64;
 
-                
+                // Create test violations
                 create_test_violations(&db, guild_id, total_violations).await;
 
-                
+                // Test combined severity + detection_type filter
                 let rows = sqlx::query(
                     "SELECT id, severity, detection_type FROM violations
                      WHERE guild_id = ? AND severity = ? AND detection_type = ?"
@@ -3403,7 +3418,7 @@ mod property_tests {
                 .await
                 .expect("should fetch filtered violations");
 
-                
+                // Verify all returned violations match both filters
                 for row in &rows {
                     use sqlx::Row;
                     let row_severity: String = row.get("severity");
@@ -3421,8 +3436,8 @@ mod property_tests {
                     );
                 }
 
-                
-                
+                // Verify expected count: i % 3 == 0 (high) AND i % 2 == 0 (regex)
+                // This means i % 6 == 0
                 let expected_count = (0..total_violations).filter(|i| i % 6 == 0).count();
                 prop_assert_eq!(
                     rows.len(),
@@ -3434,21 +3449,21 @@ mod property_tests {
             }).expect("property test should pass")
         }
 
-        
-        
-        
-        
-        
+        /// **Feature: web-dashboard, Property 9: Configuration Validation**
+        /// **Validates: Requirements 6.3, 6.4**
+        ///
+        /// For any configuration update with invalid values (negative threshold, zero timeout,
+        /// threshold > 1.0), the API SHALL reject the request with a 400 status.
         #[test]
         fn prop_config_validation(
             severity_threshold in prop::option::of(-10.0f32..10.0f32),
             buffer_timeout_secs in prop::option::of(0u64..1000),
         ) {
-            
+            // Test severity_threshold validation
             if let Some(threshold) = severity_threshold {
                 let is_valid = (0.0..=1.0).contains(&threshold);
 
-                
+                // Simulate validation logic from update_config
                 let validation_result = if !(0.0..=1.0).contains(&threshold) {
                     Err("severity_threshold must be between 0.0 and 1.0")
                 } else {
@@ -3470,11 +3485,11 @@ mod property_tests {
                 }
             }
 
-            
+            // Test buffer_timeout_secs validation
             if let Some(timeout) = buffer_timeout_secs {
                 let is_valid = timeout > 0;
 
-                
+                // Simulate validation logic from update_config
                 let validation_result = if timeout == 0 {
                     Err("buffer_timeout_secs must be greater than 0")
                 } else {
@@ -3497,11 +3512,11 @@ mod property_tests {
             }
         }
 
-        
-        
-        
-        
-        
+        /// **Feature: web-dashboard, Property 10: Audit Log Completeness**
+        /// **Validates: Requirements 7.4, 8.4**
+        ///
+        /// For any configuration or rules change via the API, an audit log entry SHALL be created
+        /// containing the user ID, action type, and timestamp.
         #[test]
         fn prop_audit_log_completeness(
             guild_id in 1u64..1_000_000u64,
@@ -3512,13 +3527,13 @@ mod property_tests {
             rt.block_on(async {
                 let db = Database::in_memory().await.expect("should create db");
 
-                
+                // Record the time before the action
                 let before = chrono::Utc::now();
 
-                
+                // Perform different types of actions that should create audit logs
                 let (action_name, details) = match action_type {
                     0 => {
-                        
+                        // Simulate rules update
                         let action = "rules_updated";
                         db.create_audit_log(guild_id, &user_id, action, None)
                             .await
@@ -3526,7 +3541,7 @@ mod property_tests {
                         (action, None)
                     }
                     1 => {
-                        
+                        // Simulate rules cleared
                         let action = "rules_cleared";
                         db.create_audit_log(guild_id, &user_id, action, None)
                             .await
@@ -3534,7 +3549,7 @@ mod property_tests {
                         (action, None)
                     }
                     2 => {
-                        
+                        // Simulate config update
                         let action = "config_updated";
                         db.create_audit_log(guild_id, &user_id, action, None)
                             .await
@@ -3544,24 +3559,24 @@ mod property_tests {
                     _ => unreachable!(),
                 };
 
-                
+                // Record the time after the action
                 let after = chrono::Utc::now();
 
-                
+                // Retrieve audit logs for this guild
                 let logs = db.get_audit_logs(guild_id, 10, 0)
                     .await
                     .expect("should get audit logs");
 
-                
+                // Verify that an audit log entry was created
                 prop_assert!(
                     !logs.is_empty(),
                     "Audit log should contain at least one entry"
                 );
 
-                
+                // Find the most recent log entry (should be our action)
                 let log = &logs[0];
 
-                
+                // Verify the audit log contains the required fields
                 prop_assert_eq!(
                     log.guild_id,
                     guild_id,
@@ -3580,7 +3595,7 @@ mod property_tests {
                     "Audit log should contain correct action type"
                 );
 
-                
+                // Verify timestamp is within reasonable bounds
                 prop_assert!(
                     log.timestamp >= before && log.timestamp <= after,
                     "Audit log timestamp should be between {} and {}, got {}",
@@ -3589,7 +3604,7 @@ mod property_tests {
                     log.timestamp
                 );
 
-                
+                // Verify details field exists (even if None)
                 prop_assert_eq!(
                     &log.details,
                     &details,
@@ -3600,7 +3615,7 @@ mod property_tests {
             }).expect("property test should pass")
         }
 
-        
+        /// Test that multiple actions create multiple audit log entries
         #[test]
         fn prop_audit_log_multiple_actions(
             guild_id in 1u64..1_000_000u64,
@@ -3611,7 +3626,7 @@ mod property_tests {
             rt.block_on(async {
                 let db = Database::in_memory().await.expect("should create db");
 
-                
+                // Perform multiple actions
                 for i in 0..num_actions {
                     let action = match i % 3 {
                         0 => "rules_updated",
@@ -3624,12 +3639,12 @@ mod property_tests {
                         .expect("should create audit log");
                 }
 
-                
+                // Retrieve audit logs
                 let logs = db.get_audit_logs(guild_id, 100, 0)
                     .await
                     .expect("should get audit logs");
 
-                
+                // Verify all actions were logged
                 prop_assert_eq!(
                     logs.len(),
                     num_actions,
@@ -3638,7 +3653,7 @@ mod property_tests {
                     logs.len()
                 );
 
-                
+                // Verify all entries have required fields
                 for (i, log) in logs.iter().enumerate() {
                     prop_assert_eq!(
                         log.guild_id,
@@ -3665,7 +3680,7 @@ mod property_tests {
             }).expect("property test should pass")
         }
 
-        
+        /// Test that audit logs are isolated by guild
         #[test]
         fn prop_audit_log_guild_isolation(
             guild_id_1 in 1u64..500_000u64,
@@ -3676,32 +3691,32 @@ mod property_tests {
             rt.block_on(async {
                 let db = Database::in_memory().await.expect("should create db");
 
-                
+                // Create audit logs for guild 1
                 db.create_audit_log(guild_id_1, &user_id, "rules_updated", None)
                     .await
                     .expect("should create audit log for guild 1");
 
-                
+                // Create audit logs for guild 2
                 db.create_audit_log(guild_id_2, &user_id, "config_updated", None)
                     .await
                     .expect("should create audit log for guild 2");
 
-                
+                // Retrieve logs for guild 1
                 let logs_1 = db.get_audit_logs(guild_id_1, 100, 0)
                     .await
                     .expect("should get audit logs for guild 1");
 
-                
+                // Retrieve logs for guild 2
                 let logs_2 = db.get_audit_logs(guild_id_2, 100, 0)
                     .await
                     .expect("should get audit logs for guild 2");
 
-                
+                // Verify guild 1 logs only contain guild 1 entries
                 prop_assert_eq!(logs_1.len(), 1, "Guild 1 should have 1 log entry");
                 prop_assert_eq!(logs_1[0].guild_id, guild_id_1, "Guild 1 log should have correct guild_id");
                 prop_assert_eq!(&logs_1[0].action, "rules_updated", "Guild 1 log should have correct action");
 
-                
+                // Verify guild 2 logs only contain guild 2 entries
                 prop_assert_eq!(logs_2.len(), 1, "Guild 2 should have 1 log entry");
                 prop_assert_eq!(logs_2[0].guild_id, guild_id_2, "Guild 2 log should have correct guild_id");
                 prop_assert_eq!(&logs_2[0].action, "config_updated", "Guild 2 log should have correct action");
@@ -3710,11 +3725,11 @@ mod property_tests {
             }).expect("property test should pass")
         }
 
-        
-        
-        
-        
-        
+        /// **Feature: web-dashboard, Property 11: Warning Search Correctness**
+        /// **Validates: Requirements 7.1**
+        ///
+        /// For any warning search query, all returned users SHALL have active warnings
+        /// matching the search criteria.
         #[test]
         fn prop_warning_search_correctness(
             num_users in 5usize..30,
@@ -3729,11 +3744,11 @@ mod property_tests {
                 let warning_system = WarningSystem::new(db.clone());
                 let guild_id = 55555u64;
 
-                
+                // Create warnings for multiple users
                 for i in 0..num_users {
                     let user_id = 10000u64 + i as u64;
 
-                    
+                    // Record violations to create warnings
                     let _ = warning_system
                         .record_violation(
                             user_id,
@@ -3746,10 +3761,10 @@ mod property_tests {
                         .await;
                 }
 
-                
+                // Get all warnings for the guild
                 let all_warnings = warning_system.get_guild_warnings(guild_id).await;
 
-                
+                // Verify all returned warnings have active warnings (level > 0)
                 for warning in &all_warnings {
                     prop_assert!(
                         warning.level as i32 > 0,
@@ -3758,23 +3773,23 @@ mod property_tests {
                     );
                 }
 
-                
+                // Verify we got the expected number of warnings
                 prop_assert_eq!(
                     all_warnings.len(),
                     num_users,
                     "Should return warnings for all users with active warnings"
                 );
 
-                
+                // Test search by user_id (simulating search functionality)
                 let search_user_id = 10000u64 + (search_user_index % num_users) as u64;
 
-                
+                // Filter warnings by user_id (simulating search)
                 let filtered_warnings: Vec<_> = all_warnings
                     .iter()
                     .filter(|w| w.user_id == search_user_id)
                     .collect();
 
-                
+                // Verify search results
                 prop_assert_eq!(
                     filtered_warnings.len(),
                     1,
@@ -3796,7 +3811,7 @@ mod property_tests {
             }).expect("property test should pass")
         }
 
-        
+        /// Test that warnings with level 0 (None) are not returned
         #[test]
         fn prop_warning_search_excludes_cleared(
             num_users in 5usize..20,
@@ -3811,7 +3826,7 @@ mod property_tests {
                 let warning_system = WarningSystem::new(db.clone());
                 let guild_id = 66666u64;
 
-                
+                // Create warnings for multiple users
                 for i in 0..num_users {
                     let user_id = 20000u64 + i as u64;
 
@@ -3827,24 +3842,24 @@ mod property_tests {
                         .await;
                 }
 
-                
+                // Clear warnings for some users
                 let clear_count = num_to_clear.min(num_users);
                 for i in 0..clear_count {
                     let user_id = 20000u64 + i as u64;
                     let _ = warning_system.clear_warnings(user_id, guild_id).await;
                 }
 
-                
+                // Get all warnings for the guild
                 let warnings = warning_system.get_guild_warnings(guild_id).await;
 
-                
+                // Verify no cleared warnings are returned
                 for warning in &warnings {
                     prop_assert!(
                         warning.level as i32 > 0,
                         "Cleared warnings (level 0) should not be returned"
                     );
 
-                    
+                    // Verify this user_id is not in the cleared range
                     let user_index = (warning.user_id - 20000) as usize;
                     prop_assert!(
                         user_index >= clear_count,
@@ -3853,7 +3868,7 @@ mod property_tests {
                     );
                 }
 
-                
+                // Verify we got the expected number of warnings
                 let expected_count = num_users - clear_count;
                 prop_assert_eq!(
                     warnings.len(),
@@ -3868,7 +3883,7 @@ mod property_tests {
             }).expect("property test should pass")
         }
 
-        
+        /// Test that warnings are properly isolated by guild
         #[test]
         fn prop_warning_search_guild_isolation(
             guild_id_1 in 1u64..500_000u64,
@@ -3883,7 +3898,7 @@ mod property_tests {
                 let db = Arc::new(Database::in_memory().await.expect("should create db"));
                 let warning_system = WarningSystem::new(db.clone());
 
-                
+                // Create warnings for guild 1
                 for i in 0..num_users {
                     let user_id = 30000u64 + i as u64;
                     let _ = warning_system
@@ -3898,7 +3913,7 @@ mod property_tests {
                         .await;
                 }
 
-                
+                // Create warnings for guild 2
                 for i in 0..num_users {
                     let user_id = 40000u64 + i as u64;
                     let _ = warning_system
@@ -3913,13 +3928,13 @@ mod property_tests {
                         .await;
                 }
 
-                
+                // Get warnings for guild 1
                 let warnings_1 = warning_system.get_guild_warnings(guild_id_1).await;
 
-                
+                // Get warnings for guild 2
                 let warnings_2 = warning_system.get_guild_warnings(guild_id_2).await;
 
-                
+                // Verify guild 1 warnings only contain guild 1 users
                 prop_assert_eq!(
                     warnings_1.len(),
                     num_users,
@@ -3940,7 +3955,7 @@ mod property_tests {
                     );
                 }
 
-                
+                // Verify guild 2 warnings only contain guild 2 users
                 prop_assert_eq!(
                     warnings_2.len(),
                     num_users,
@@ -3967,9 +3982,9 @@ mod property_tests {
     }
 }
 
+// ========== Notification Endpoints ==========
 
-
-
+/// Get notifications for a guild
 async fn get_notifications(
     State(state): State<AppState>,
     Path(guild_id): Path<String>,
@@ -3996,7 +4011,7 @@ async fn get_notifications(
     })))
 }
 
-
+/// Mark notification as read
 async fn mark_notification_read(
     State(state): State<AppState>,
     Path((guild_id, notification_id)): Path<(String, String)>,
@@ -4021,7 +4036,7 @@ async fn mark_notification_read(
     })))
 }
 
-
+/// Mark notification as unread
 async fn mark_notification_unread(
     State(state): State<AppState>,
     Path((guild_id, notification_id)): Path<(String, String)>,
@@ -4046,7 +4061,7 @@ async fn mark_notification_unread(
     })))
 }
 
-
+/// Get notification preferences for a guild
 async fn get_notification_preferences(
     State(state): State<AppState>,
     Path(guild_id): Path<String>,
@@ -4066,7 +4081,7 @@ async fn get_notification_preferences(
     Ok(Json(preferences))
 }
 
-
+/// Update notification preferences for a guild
 async fn update_notification_preferences(
     State(state): State<AppState>,
     Path(guild_id): Path<String>,
@@ -4074,7 +4089,7 @@ async fn update_notification_preferences(
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     let guild_id: u64 = guild_id.parse().map_err(|_| StatusCode::BAD_REQUEST)?;
 
-    
+    // Ensure guild_id matches
     if preferences.guild_id != guild_id {
         return Err(StatusCode::BAD_REQUEST);
     }

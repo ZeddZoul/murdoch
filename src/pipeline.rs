@@ -1,3 +1,8 @@
+//! Mod-Director pipeline orchestration.
+//!
+//! Composes RegexFilter, MessageBuffer, GeminiAnalyzer, and DiscordClient
+//! into a unified message processing pipeline with warning system integration.
+
 use std::sync::Arc;
 
 use chrono::Utc;
@@ -19,27 +24,27 @@ use crate::models::{BufferedMessage, DetectionLayer, FilterResult, FlushTrigger,
 use crate::rules::RulesEngine;
 use crate::warnings::WarningSystem;
 
-
+/// The Mod-Director pipeline orchestrator.
 pub struct ModDirectorPipeline {
-    
+    /// Layer 1: Regex filter for instant pattern matching.
     regex_filter: Arc<RegexFilter>,
-    
+    /// Layer 2: Message buffer for batching.
     message_buffer: Arc<MessageBuffer>,
-    
+    /// Layer 3: Gemini analyzer for semantic analysis.
     gemini_analyzer: Option<Arc<GeminiAnalyzer>>,
-    
+    /// Discord client for actions.
     discord_client: Arc<DiscordClient>,
-    
+    /// Whether Gemini is available (for graceful degradation).
     gemini_available: Arc<RwLock<bool>>,
-    
+    /// Conversation context tracker.
     context_tracker: Arc<ContextTracker>,
-    
+    /// Rules engine for server-specific rules.
     rules_engine: Option<Arc<RulesEngine>>,
-    
+    /// Warning system for escalation.
     warning_system: Option<Arc<WarningSystem>>,
-    
+    /// WebSocket manager for real-time updates.
     websocket_manager: Option<Arc<crate::websocket::WebSocketManager>>,
-    
+    /// Database for server config.
     database: Option<Arc<Database>>,
 }
 
@@ -87,7 +92,7 @@ impl ModDirectorPipeline {
         self
     }
 
-    
+    /// Get server config from database, with defaults if not configured.
     async fn get_server_config(&self, guild_id: u64) -> crate::database::ServerConfig {
         if let Some(db) = &self.database {
             match db.get_server_config(guild_id).await {
@@ -102,7 +107,7 @@ impl ModDirectorPipeline {
         }
     }
 
-    
+    /// Runs a message through regex → buffer → Gemini analysis.
     pub async fn process_message(&self, message: &Message) -> Result<()> {
         let context_msg = ContextMessage {
             message_id: message.id.get(),
@@ -125,7 +130,7 @@ impl ModDirectorPipeline {
                 reason,
                 pattern_type,
             } => {
-                
+                // Immediate violation from regex
                 let severity = match pattern_type {
                     crate::models::PatternType::Slur => SeverityLevel::High,
                     crate::models::PatternType::InviteLink => SeverityLevel::Medium,
@@ -146,7 +151,7 @@ impl ModDirectorPipeline {
 
                 self.discord_client.handle_violation(report).await?;
 
-                
+                // Record violation and execute warning action
                 if let Some(guild_id) = message.guild_id {
                     self.handle_warning_escalation(
                         guild_id,
@@ -158,8 +163,8 @@ impl ModDirectorPipeline {
                     )
                     .await?;
 
-                    
-                    let action_taken = "message_deleted"; 
+                    // Broadcast violation event to WebSocket clients
+                    let action_taken = "message_deleted"; // Regex violations always delete
                     self.broadcast_violation_event(
                         guild_id.get(),
                         message.author.id.get(),
@@ -183,11 +188,11 @@ impl ModDirectorPipeline {
                 );
             }
             FilterResult::Pass => {
-                
+                // Check if Gemini is available
                 let gemini_available = *self.gemini_available.read().await;
 
                 if gemini_available && self.gemini_analyzer.is_some() {
-                    
+                    // Layer 2: Buffer for semantic analysis
                     let buffered = BufferedMessage {
                         message_id: message.id,
                         content: message.content.clone(),
@@ -203,14 +208,14 @@ impl ModDirectorPipeline {
                         }
                     }
                 }
-                
+                // If Gemini unavailable, message passes through (graceful degradation)
             }
         }
 
         Ok(())
     }
 
-    
+    /// Handle warning escalation for a violation.
     async fn handle_warning_escalation(
         &self,
         guild_id: serenity::model::id::GuildId,
@@ -241,12 +246,12 @@ impl ModDirectorPipeline {
             )
             .await?;
 
-        
+        // Queue the appropriate Discord action
         self.discord_client
             .queue_warning_action(GuildId::new(guild_id.get()), user_id, warning_level, reason)
             .await?;
 
-        
+        // If user was kicked, mark them as kicked for future escalation
         if warning_level == crate::warnings::WarningLevel::Kick {
             warning_system
                 .mark_kicked(user_id.get(), guild_id.get())
@@ -263,8 +268,8 @@ impl ModDirectorPipeline {
         Ok(())
     }
 
-    
-    
+    /// Handle warning escalation silently (record violation, return level, don't queue action).
+    /// This is used when we want to accumulate violations and send a summarized notification.
     async fn handle_warning_escalation_silent(
         &self,
         guild_id: serenity::model::id::GuildId,
@@ -295,7 +300,7 @@ impl ModDirectorPipeline {
             )
             .await?;
 
-        
+        // If user was kicked, mark them as kicked for future escalation
         if warning_level == crate::warnings::WarningLevel::Kick {
             warning_system
                 .mark_kicked(user_id.get(), guild_id.get())
@@ -312,7 +317,7 @@ impl ModDirectorPipeline {
         Ok(warning_level)
     }
 
-    
+    /// Broadcast violation event to WebSocket clients.
     async fn broadcast_violation_event(
         &self,
         guild_id: u64,
@@ -325,7 +330,7 @@ impl ModDirectorPipeline {
             let event = crate::websocket::WsEvent::Violation(crate::websocket::ViolationEvent {
                 guild_id: guild_id.to_string(),
                 user_id: user_id.to_string(),
-                username: None, 
+                username: None, // Will be enriched by frontend if needed
                 severity: severity.to_string(),
                 reason: reason.to_string(),
                 action_taken: action_taken.to_string(),
@@ -338,7 +343,7 @@ impl ModDirectorPipeline {
         }
     }
 
-    
+    /// Flush the message buffer and process with Gemini.
     pub async fn flush_buffer(&self) -> Result<()> {
         let Some(analyzer) = &self.gemini_analyzer else {
             return Ok(());
@@ -351,10 +356,10 @@ impl ModDirectorPipeline {
 
         tracing::debug!(count = messages.len(), "Flushing buffer to Gemini");
 
-        
+        // Get channel ID from first message for context
         let channel_id = messages.first().map(|m| m.channel_id.get()).unwrap_or(0);
 
-        
+        // Get guild_id and server config
         let guild_id = messages.first().and_then(|m| m.guild_id);
         let server_config = if let Some(gid) = guild_id {
             self.get_server_config(gid.get()).await
@@ -362,9 +367,9 @@ impl ModDirectorPipeline {
             crate::database::ServerConfig::default()
         };
 
-        
+        // Get server rules if available
         let server_rules = if let Some(rules_engine) = &self.rules_engine {
-            
+            // Extract guild_id from first message
             if let Some(guild_id) = guild_id {
                 match rules_engine.get_rules(guild_id.get()).await {
                     Ok(Some(rules)) => {
@@ -390,32 +395,32 @@ impl ModDirectorPipeline {
             None
         };
 
-        
+        // Get conversation context
         let context = self
             .context_tracker
             .get_context(channel_id, server_rules)
             .await;
 
-        
+        // Use enhanced analysis with context
         match analyzer
             .analyze_with_context(messages.clone(), context)
             .await
         {
             Ok(response) => {
-                
+                // Mark Gemini as available
                 *self.gemini_available.write().await = true;
 
-                
+                // Handle coordinated harassment if detected
                 if response.coordinated_harassment.is_valid() {
                     tracing::warn!(
                         target_user = ?response.coordinated_harassment.target_user_id,
                         participants = ?response.coordinated_harassment.participant_ids,
                         "Coordinated harassment detected"
                     );
-                    
+                    // TODO: Implement coordinated harassment response
                 }
 
-                
+                // Handle escalation detection
                 if response.escalation_detected {
                     tracing::warn!(
                         escalating_user = ?response.escalating_user_id,
@@ -423,7 +428,7 @@ impl ModDirectorPipeline {
                     );
                 }
 
-                
+                // Group violations by user for summarized notifications
                 use std::collections::HashMap;
                 let mut user_violations: HashMap<u64, Vec<crate::models::ViolationReport>> =
                     HashMap::new();
@@ -434,7 +439,7 @@ impl ModDirectorPipeline {
                 let mut user_guild_ids: HashMap<u64, serenity::model::id::GuildId> = HashMap::new();
 
                 for violation in response.violations {
-                    
+                    // Find the original message
                     let Some(original) = messages
                         .iter()
                         .find(|m| m.message_id.to_string() == violation.message_id)
@@ -444,7 +449,7 @@ impl ModDirectorPipeline {
 
                     let severity = SeverityLevel::from_score(violation.severity);
 
-                    
+                    // Skip violations below server's severity threshold
                     if violation.severity < server_config.severity_threshold {
                         tracing::debug!(
                             message_id = %original.message_id,
@@ -466,7 +471,7 @@ impl ModDirectorPipeline {
                         .timestamp(Utc::now())
                         .build()?;
 
-                    
+                    // Queue message deletion (but not individual notification)
                     self.discord_client
                         .queue_delete_message(original.channel_id, original.message_id)
                         .await?;
@@ -478,7 +483,7 @@ impl ModDirectorPipeline {
                         user_guild_ids.insert(user_id, guild_id);
                     }
 
-                    
+                    // Record violation and get warning level
                     if let Some(guild_id) = original.guild_id {
                         let warning_level = self
                             .handle_warning_escalation_silent(
@@ -491,7 +496,7 @@ impl ModDirectorPipeline {
                             )
                             .await?;
 
-                        
+                        // Keep highest warning level for this user
                         let current_level = user_warning_levels
                             .get(&user_id)
                             .cloned()
@@ -500,7 +505,7 @@ impl ModDirectorPipeline {
                             user_warning_levels.insert(user_id, warning_level);
                         }
 
-                        
+                        // Broadcast violation event to WebSocket clients
                         self.broadcast_violation_event(
                             guild_id.get(),
                             user_id,
@@ -523,7 +528,7 @@ impl ModDirectorPipeline {
                     );
                 }
 
-                
+                // Send summarized notification per user
                 for (user_id, violations) in user_violations {
                     if violations.is_empty() {
                         continue;
@@ -541,7 +546,7 @@ impl ModDirectorPipeline {
                         .cloned()
                         .unwrap_or(crate::warnings::WarningLevel::Warning);
 
-                    
+                    // Queue the warning action (timeout/kick/ban)
                     if let Some(guild_id) = user_guild_ids.get(&user_id) {
                         let first_reason = violations
                             .first()
@@ -557,7 +562,7 @@ impl ModDirectorPipeline {
                             .await?;
                     }
 
-                    
+                    // Queue summarized notification
                     self.discord_client
                         .queue_summary_notification(
                             channel_id,
@@ -575,10 +580,10 @@ impl ModDirectorPipeline {
             Err(e) => {
                 tracing::error!(error = %e, "Gemini analysis failed, returning messages to buffer");
 
-                
+                // Mark Gemini as unavailable for graceful degradation
                 *self.gemini_available.write().await = false;
 
-                
+                // Return messages to buffer for retry
                 self.message_buffer.return_messages(messages);
             }
         }
@@ -586,46 +591,46 @@ impl ModDirectorPipeline {
         Ok(())
     }
 
-    
+    /// Check if a timeout flush is needed.
     pub fn should_flush(&self) -> bool {
         self.message_buffer.should_flush().is_some()
     }
 
-    
+    /// Get reference to the message buffer.
     pub fn buffer(&self) -> &MessageBuffer {
         &self.message_buffer
     }
 
-    
+    /// Check if Gemini is currently available.
     pub async fn is_gemini_available(&self) -> bool {
         *self.gemini_available.read().await
     }
 
-    
+    /// Set Gemini availability (for testing).
     pub async fn set_gemini_available(&self, available: bool) {
         *self.gemini_available.write().await = available;
     }
 }
 
-
+/// Serenity event handler that routes messages to the pipeline.
 pub struct MurdochHandler {
     pipeline: Arc<ModDirectorPipeline>,
 }
 
 impl MurdochHandler {
-    
+    /// Create a new handler with the given pipeline.
     pub fn new(pipeline: ModDirectorPipeline) -> Self {
         Self {
             pipeline: Arc::new(pipeline),
         }
     }
 
-    
+    /// Create a new handler with a shared pipeline.
     pub fn with_shared_pipeline(pipeline: Arc<ModDirectorPipeline>) -> Self {
         Self { pipeline }
     }
 
-    
+    /// Get a reference to the pipeline.
     pub fn pipeline(&self) -> &ModDirectorPipeline {
         &self.pipeline
     }
@@ -641,7 +646,7 @@ impl EventHandler for MurdochHandler {
             "Received message"
         );
 
-        
+        // Ignore bot messages
         if msg.author.bot {
             tracing::debug!("Ignoring bot message");
             return;
@@ -664,7 +669,7 @@ impl EventHandler for MurdochHandler {
     }
 }
 
-
+/// Spawn a background task to check for timeout flushes.
 pub fn spawn_flush_task(pipeline: Arc<ModDirectorPipeline>) {
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
@@ -699,7 +704,7 @@ mod tests {
         let regex_filter = RegexFilter::new(patterns);
         let message_buffer = MessageBuffer::with_config(10, 30);
 
-        
+        // Create a dummy HTTP client (won't be used in tests)
         let http = Arc::new(Http::new("dummy_token"));
         let discord_client = DiscordClient::new(http, Some(456));
 
@@ -710,7 +715,7 @@ mod tests {
     fn pipeline_regex_filter_works() {
         let pipeline = test_pipeline();
 
-        
+        // Test that regex filter is accessible
         let result = pipeline.regex_filter.evaluate("contains badword here");
         assert!(matches!(result, FilterResult::Violation { .. }));
 
@@ -722,14 +727,14 @@ mod tests {
     async fn pipeline_graceful_degradation() {
         let pipeline = test_pipeline();
 
-        
+        // Initially available
         assert!(pipeline.is_gemini_available().await);
 
-        
+        // Set unavailable
         pipeline.set_gemini_available(false).await;
         assert!(!pipeline.is_gemini_available().await);
 
-        
+        // Set available again
         pipeline.set_gemini_available(true).await;
         assert!(pipeline.is_gemini_available().await);
     }
@@ -757,8 +762,8 @@ mod property_tests {
 
         let pipeline = ModDirectorPipeline::new(regex_filter, message_buffer, None, discord_client);
 
-        
-        
+        // Set initial availability synchronously via internal state
+        // (In real code, this would be set based on actual API availability)
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             pipeline.set_gemini_available(gemini_available).await;
@@ -770,20 +775,20 @@ mod property_tests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(100))]
 
-        
-        
-        
-        
-        
+        /// **Feature: murdoch-discord-bot, Property 13: Graceful Degradation on Gemini Unavailability**
+        /// **Validates: Requirements 5.3**
+        ///
+        /// For any period when the Gemini API is unavailable, the system SHALL
+        /// continue processing messages through regex-only filtering.
         #[test]
         fn prop_graceful_degradation_regex_still_works(
             clean_content in "[a-z ]{5,50}".prop_filter("no badword", |s| !s.contains("badword")),
             bad_content in "[a-z ]{0,20}badword[a-z ]{0,20}",
         ) {
-            
+            // Test with Gemini unavailable
             let pipeline = test_pipeline_with_gemini(false);
 
-            
+            // Regex filter should still work
             let clean_result = pipeline.regex_filter.evaluate(&clean_content);
             prop_assert!(
                 matches!(clean_result, crate::models::FilterResult::Pass),
@@ -797,17 +802,17 @@ mod property_tests {
             );
         }
 
-        
+        /// Verify that availability state can be toggled.
         #[test]
         fn prop_availability_toggle(initial in any::<bool>(), final_state in any::<bool>()) {
             let pipeline = test_pipeline_with_gemini(initial);
 
             let rt = tokio::runtime::Runtime::new().unwrap();
             rt.block_on(async {
-                
+                // Verify initial state
                 prop_assert_eq!(pipeline.is_gemini_available().await, initial);
 
-                
+                // Toggle to final state
                 pipeline.set_gemini_available(final_state).await;
                 prop_assert_eq!(pipeline.is_gemini_available().await, final_state);
 

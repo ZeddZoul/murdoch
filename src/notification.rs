@@ -1,6 +1,6 @@
-
-
-
+//! Notification system for sending alerts via multiple channels.
+//!
+//! Supports in-app notifications, Discord webhooks, and critical event detection.
 
 use std::sync::Arc;
 
@@ -12,7 +12,7 @@ use crate::database::Database;
 use crate::error::{MurdochError, Result};
 use crate::websocket::{WebSocketManager, WsEvent};
 
-
+/// Notification channel types
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NotificationChannel {
@@ -20,7 +20,7 @@ pub enum NotificationChannel {
     DiscordWebhook,
 }
 
-
+/// Notification priority levels
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum NotificationPriority {
@@ -31,7 +31,7 @@ pub enum NotificationPriority {
 }
 
 impl NotificationPriority {
-    
+    /// Convert to database string representation
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Low => "low",
@@ -41,6 +41,7 @@ impl NotificationPriority {
         }
     }
 
+    /// Parse from database string
     pub fn from_str(s: &str) -> Option<Self> {
         match s {
             "low" => Some(Self::Low),
@@ -52,6 +53,7 @@ impl NotificationPriority {
     }
 }
 
+/// Notification event types
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum NotificationEventType {
@@ -74,7 +76,7 @@ impl NotificationEventType {
     }
 }
 
-
+/// A notification to be sent
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Notification {
     pub guild_id: u64,
@@ -86,7 +88,7 @@ pub struct Notification {
     pub link: Option<String>,
 }
 
-
+/// Notification preferences for a guild
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NotificationPreferences {
     pub guild_id: u64,
@@ -112,7 +114,7 @@ impl Default for NotificationPreferences {
     }
 }
 
-
+/// Stored notification record
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NotificationRecord {
     pub id: i64,
@@ -126,7 +128,7 @@ pub struct NotificationRecord {
     pub created_at: DateTime<Utc>,
 }
 
-
+/// Notification service for managing alerts
 pub struct NotificationService {
     db: Arc<Database>,
     http_client: reqwest::Client,
@@ -134,7 +136,7 @@ pub struct NotificationService {
 }
 
 impl NotificationService {
-    
+    /// Create a new notification service
     pub fn new(db: Arc<Database>) -> Self {
         Self {
             db,
@@ -143,7 +145,7 @@ impl NotificationService {
         }
     }
 
-    
+    /// Create with WebSocket manager for real-time notifications
     pub fn with_websocket(db: Arc<Database>, ws_manager: Arc<WebSocketManager>) -> Self {
         Self {
             db,
@@ -152,9 +154,9 @@ impl NotificationService {
         }
     }
 
-    
+    /// Send a notification through configured channels
     pub async fn send(&self, notification: Notification) -> Result<()> {
-        
+        // Check if notifications are muted
         let prefs = self.get_preferences(notification.guild_id).await?;
 
         if let Some(muted_until) = prefs.muted_until {
@@ -168,7 +170,7 @@ impl NotificationService {
             }
         }
 
-        
+        // Check if event type is enabled
         if !prefs.enabled_events.contains(&notification.event_type) {
             tracing::debug!(
                 "Event type {:?} not enabled for guild {}",
@@ -178,7 +180,7 @@ impl NotificationService {
             return Ok(());
         }
 
-        
+        // Check priority threshold
         if !self.meets_threshold(notification.priority, prefs.notification_threshold) {
             tracing::debug!(
                 "Notification priority {:?} below threshold {:?} for guild {}",
@@ -189,10 +191,10 @@ impl NotificationService {
             return Ok(());
         }
 
-        
+        // Send to in-app (always)
         self.send_in_app(&notification).await?;
 
-        
+        // Send to Discord webhook if configured
         if let Some(webhook_url) = prefs.discord_webhook_url {
             self.send_discord_webhook(&webhook_url, &notification)
                 .await?;
@@ -201,9 +203,9 @@ impl NotificationService {
         Ok(())
     }
 
-    
+    /// Send in-app notification
     async fn send_in_app(&self, notification: &Notification) -> Result<()> {
-        
+        // Store in database
         let id = sqlx::query(
             "INSERT INTO notifications (guild_id, user_id, type, title, message, priority, read, created_at)
              VALUES (?, ?, ?, ?, ?, ?, 0, ?)",
@@ -226,7 +228,7 @@ impl NotificationService {
             notification.guild_id
         );
 
-        
+        // Broadcast via WebSocket if available
         if let Some(ws_manager) = &self.ws_manager {
             let event = WsEvent::Notification(crate::websocket::NotificationEvent {
                 guild_id: notification.guild_id.to_string(),
@@ -242,7 +244,7 @@ impl NotificationService {
         Ok(())
     }
 
-    
+    /// Send Discord webhook notification with retry
     async fn send_discord_webhook(
         &self,
         webhook_url: &str,
@@ -262,7 +264,6 @@ impl NotificationService {
             "embeds": [embed]
         });
 
-        
         let mut attempts = 0;
         let max_attempts = 3;
 
@@ -305,7 +306,6 @@ impl NotificationService {
         )))
     }
 
-    
     pub async fn get_preferences(&self, guild_id: u64) -> Result<NotificationPreferences> {
         let row = sqlx::query(
             "SELECT guild_id, discord_webhook_url, notification_threshold, enabled_events, muted_until
@@ -348,7 +348,6 @@ impl NotificationService {
         }
     }
 
-    
     pub async fn update_preferences(&self, prefs: &NotificationPreferences) -> Result<()> {
         let enabled_events_json = serde_json::to_string(&prefs.enabled_events).map_err(|e| {
             MurdochError::Serialization(format!("Failed to serialize events: {}", e))
@@ -383,7 +382,6 @@ impl NotificationService {
         Ok(())
     }
 
-    
     pub async fn get_notifications(
         &self,
         guild_id: u64,
@@ -445,7 +443,6 @@ impl NotificationService {
         Ok(notifications)
     }
 
-    
     pub async fn mark_as_read(&self, notification_id: i64) -> Result<()> {
         let result = sqlx::query("UPDATE notifications SET read = 1 WHERE id = ?")
             .bind(notification_id)
@@ -454,13 +451,14 @@ impl NotificationService {
             .map_err(|e| MurdochError::Database(format!("Failed to mark as read: {}", e)))?;
 
         if result.rows_affected() == 0 {
-            return Err(MurdochError::Database("Notification not found".to_string()));
+            return Err(MurdochError::Database(
+                "Notification not found".to_string(),
+            ));
         }
 
         Ok(())
     }
 
-    
     pub async fn mark_as_unread(&self, notification_id: i64) -> Result<()> {
         let result = sqlx::query("UPDATE notifications SET read = 0 WHERE id = ?")
             .bind(notification_id)
@@ -469,13 +467,14 @@ impl NotificationService {
             .map_err(|e| MurdochError::Database(format!("Failed to mark as unread: {}", e)))?;
 
         if result.rows_affected() == 0 {
-            return Err(MurdochError::Database("Notification not found".to_string()));
+            return Err(MurdochError::Database(
+                "Notification not found".to_string(),
+            ));
         }
 
         Ok(())
     }
 
-    
     fn meets_threshold(
         &self,
         priority: NotificationPriority,
@@ -498,13 +497,12 @@ impl NotificationService {
         priority_value >= threshold_value
     }
 
-    
     fn priority_color(&self, priority: NotificationPriority) -> u32 {
         match priority {
-            NotificationPriority::Low => 0x95a5a6,      
-            NotificationPriority::Medium => 0x3498db,   
-            NotificationPriority::High => 0xe67e22,     
-            NotificationPriority::Critical => 0xe74c3c, 
+            NotificationPriority::Low => 0x95a5a6,
+            NotificationPriority::Medium => 0x3498db,
+            NotificationPriority::High => 0xe67e22,
+            NotificationPriority::Critical => 0xe74c3c,
         }
     }
 }
@@ -518,7 +516,6 @@ mod tests {
         let db = Database::in_memory().await.expect("should create db");
         let service = NotificationService::new(Arc::new(db));
 
-        
         assert!(service.ws_manager.is_none());
     }
 
@@ -533,7 +530,10 @@ mod tests {
             .expect("should get preferences");
 
         assert_eq!(prefs.guild_id, 12345);
-        assert_eq!(prefs.notification_threshold, NotificationPriority::Medium);
+        assert_eq!(
+            prefs.notification_threshold,
+            NotificationPriority::Medium
+        );
         assert!(prefs.discord_webhook_url.is_none());
         assert!(prefs.muted_until.is_none());
     }
@@ -545,7 +545,7 @@ mod tests {
 
         let prefs = NotificationPreferences {
             guild_id: 99999,
-            discord_webhook_url: Some("https:
+            discord_webhook_url: Some("https://discord.com/api/webhooks/test".to_string()),
             notification_threshold: NotificationPriority::High,
             enabled_events: vec![NotificationEventType::HealthScoreDrop],
             muted_until: None,
@@ -562,10 +562,13 @@ mod tests {
             .expect("should get preferences");
 
         assert_eq!(retrieved.guild_id, 99999);
-        assert_eq!(retrieved.notification_threshold, NotificationPriority::High);
+        assert_eq!(
+            retrieved.notification_threshold,
+            NotificationPriority::High
+        );
         assert_eq!(
             retrieved.discord_webhook_url,
-            Some("https:
+            Some("https://discord.com/api/webhooks/test".to_string())
         );
         assert_eq!(retrieved.enabled_events.len(), 1);
     }
@@ -575,20 +578,31 @@ mod tests {
         let db = Database::in_memory().await.expect("should create db");
         let service = NotificationService::new(Arc::new(db));
 
-        
-        assert!(service.meets_threshold(NotificationPriority::Critical, NotificationPriority::Low));
-        assert!(
-            service.meets_threshold(NotificationPriority::Critical, NotificationPriority::Medium)
-        );
-        assert!(service.meets_threshold(NotificationPriority::Critical, NotificationPriority::High));
+        assert!(service.meets_threshold(
+            NotificationPriority::Critical,
+            NotificationPriority::Low
+        ));
+        assert!(service.meets_threshold(
+            NotificationPriority::Critical,
+            NotificationPriority::Medium
+        ));
+        assert!(service.meets_threshold(
+            NotificationPriority::Critical,
+            NotificationPriority::High
+        ));
         assert!(service.meets_threshold(
             NotificationPriority::Critical,
             NotificationPriority::Critical
         ));
 
-        
-        assert!(service.meets_threshold(NotificationPriority::Low, NotificationPriority::Low));
-        assert!(!service.meets_threshold(NotificationPriority::Low, NotificationPriority::Medium));
+        assert!(service.meets_threshold(
+            NotificationPriority::Low,
+            NotificationPriority::Low
+        ));
+        assert!(!service.meets_threshold(
+            NotificationPriority::Low,
+            NotificationPriority::Medium
+        ));
     }
 
     #[tokio::test]
@@ -596,7 +610,6 @@ mod tests {
         let db = Database::in_memory().await.expect("should create db");
         let service = NotificationService::new(Arc::new(db.clone()));
 
-        
         let id = sqlx::query(
             "INSERT INTO notifications (guild_id, type, title, message, priority, read, created_at)
              VALUES (?, ?, ?, ?, ?, 0, ?)",
@@ -612,31 +625,28 @@ mod tests {
         .expect("should insert")
         .last_insert_rowid();
 
-        
-        service.mark_as_read(id).await.expect("should mark as read");
+        service
+            .mark_as_read(id)
+            .await
+            .expect("should mark as read");
 
-        
         let row = sqlx::query("SELECT read FROM notifications WHERE id = ?")
             .bind(id)
             .fetch_one(db.pool())
             .await
             .expect("should fetch");
-
         assert_eq!(row.get::<i64, _>("read"), 1);
 
-        
         service
             .mark_as_unread(id)
             .await
             .expect("should mark as unread");
 
-        
         let row = sqlx::query("SELECT read FROM notifications WHERE id = ?")
             .bind(id)
             .fetch_one(db.pool())
             .await
             .expect("should fetch");
-
         assert_eq!(row.get::<i64, _>("read"), 0);
     }
 }
