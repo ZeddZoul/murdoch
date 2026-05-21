@@ -15,6 +15,7 @@ pub mod metrics;
 pub mod models;
 pub mod notification;
 pub mod oauth;
+pub mod platform;
 pub mod pipeline;
 pub mod raid;
 pub mod rbac;

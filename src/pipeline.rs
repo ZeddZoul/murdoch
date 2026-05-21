@@ -1,30 +1,32 @@
 //! Mod-Director pipeline orchestration.
 //!
-//! Composes RegexFilter, MessageBuffer, GeminiAnalyzer, and DiscordClient
+//! Composes RegexFilter, MessageBuffer, GeminiAnalyzer, and a pluggable PlatformAdapter
 //! into a unified message processing pipeline with warning system integration.
+//!
+//! This module is platform-agnostic — it operates on `IncomingMessage` and delegates
+//! all platform actions through the `PlatformAdapter` trait.
 
 use std::sync::Arc;
 
 use chrono::Utc;
-use serenity::async_trait;
-use serenity::model::channel::Message;
-use serenity::model::gateway::Ready;
-use serenity::model::id::GuildId;
-use serenity::prelude::*;
 use tokio::sync::RwLock;
 
 use crate::analyzer::GeminiAnalyzer;
 use crate::buffer::MessageBuffer;
 use crate::context::{ContextMessage, ContextTracker};
 use crate::database::Database;
-use crate::discord::{DiscordClient, ViolationReportBuilder};
+use crate::discord::ViolationReportBuilder;
 use crate::error::Result;
 use crate::filter::RegexFilter;
 use crate::models::{BufferedMessage, DetectionLayer, FilterResult, FlushTrigger, SeverityLevel};
+use crate::platform::{IncomingMessage, PlatformAdapter};
 use crate::rules::RulesEngine;
 use crate::warnings::WarningSystem;
 
 /// The Mod-Director pipeline orchestrator.
+///
+/// Platform-agnostic: accepts `IncomingMessage` and delegates actions
+/// through any `PlatformAdapter` implementation.
 pub struct ModDirectorPipeline {
     /// Layer 1: Regex filter for instant pattern matching.
     regex_filter: Arc<RegexFilter>,
@@ -32,8 +34,8 @@ pub struct ModDirectorPipeline {
     message_buffer: Arc<MessageBuffer>,
     /// Layer 3: Gemini analyzer for semantic analysis.
     gemini_analyzer: Option<Arc<GeminiAnalyzer>>,
-    /// Discord client for actions.
-    discord_client: Arc<DiscordClient>,
+    /// Platform adapter for executing moderation actions.
+    platform: Arc<dyn PlatformAdapter>,
     /// Whether Gemini is available (for graceful degradation).
     gemini_available: Arc<RwLock<bool>>,
     /// Conversation context tracker.
@@ -53,13 +55,13 @@ impl ModDirectorPipeline {
         regex_filter: RegexFilter,
         message_buffer: MessageBuffer,
         gemini_analyzer: Option<GeminiAnalyzer>,
-        discord_client: DiscordClient,
+        platform: Arc<dyn PlatformAdapter>,
     ) -> Self {
         Self {
             regex_filter: Arc::new(regex_filter),
             message_buffer: Arc::new(message_buffer),
             gemini_analyzer: gemini_analyzer.map(Arc::new),
-            discord_client: Arc::new(discord_client),
+            platform,
             gemini_available: Arc::new(RwLock::new(true)),
             context_tracker: Arc::new(ContextTracker::new()),
             rules_engine: None,
@@ -108,18 +110,15 @@ impl ModDirectorPipeline {
     }
 
     /// Runs a message through regex → buffer → Gemini analysis.
-    pub async fn process_message(&self, message: &Message) -> Result<()> {
+    pub async fn process_message(&self, message: &IncomingMessage) -> Result<()> {
         let context_msg = ContextMessage {
-            message_id: message.id.get(),
-            author_id: message.author.id.get(),
-            author_name: message.author.name.clone(),
+            message_id: message.message_id,
+            author_id: message.author_id,
+            author_name: message.author_name.clone(),
             content: message.content.clone(),
             timestamp: Utc::now(),
-            is_reply_to: message
-                .referenced_message
-                .as_ref()
-                .map(|m| m.author.id.get()),
-            channel_id: message.channel_id.get(),
+            is_reply_to: message.reply_to_author_id,
+            channel_id: message.channel_id,
         };
         self.context_tracker.add_message(context_msg).await;
 
@@ -139,8 +138,8 @@ impl ModDirectorPipeline {
                 };
 
                 let report = ViolationReportBuilder::new()
-                    .message_id(message.id)
-                    .author_id(message.author.id)
+                    .message_id(message.message_id)
+                    .author_id(message.author_id)
                     .channel_id(message.channel_id)
                     .reason(format!("{} ({:?})", reason, pattern_type))
                     .severity(severity)
@@ -149,14 +148,16 @@ impl ModDirectorPipeline {
                     .timestamp(Utc::now())
                     .build()?;
 
-                self.discord_client.handle_violation(report).await?;
+                // Delete message and send notification via platform adapter
+                self.platform.delete_message(message.channel_id, message.message_id).await?;
+                self.platform.send_violation_notification(message.channel_id, &report).await?;
 
                 // Record violation and execute warning action
-                if let Some(guild_id) = message.guild_id {
+                if let Some(community_id) = message.community_id {
                     self.handle_warning_escalation(
-                        guild_id,
-                        message.author.id,
-                        message.id,
+                        community_id,
+                        message.author_id,
+                        message.message_id,
                         &format!("{} ({:?})", reason, pattern_type),
                         &severity,
                         "regex",
@@ -166,8 +167,8 @@ impl ModDirectorPipeline {
                     // Broadcast violation event to WebSocket clients
                     let action_taken = "message_deleted"; // Regex violations always delete
                     self.broadcast_violation_event(
-                        guild_id.get(),
-                        message.author.id.get(),
+                        community_id,
+                        message.author_id,
                         match severity {
                             SeverityLevel::High => "high",
                             SeverityLevel::Medium => "medium",
@@ -179,11 +180,11 @@ impl ModDirectorPipeline {
                     .await;
                 }
 
-                self.discord_client.process_queue().await?;
+                self.platform.process_queue().await?;
 
                 tracing::info!(
-                    message_id = %message.id,
-                    author_id = %message.author.id,
+                    message_id = message.message_id,
+                    author_id = message.author_id,
                     "Regex filter violation detected"
                 );
             }
@@ -194,11 +195,11 @@ impl ModDirectorPipeline {
                 if gemini_available && self.gemini_analyzer.is_some() {
                     // Layer 2: Buffer for semantic analysis
                     let buffered = BufferedMessage {
-                        message_id: message.id,
+                        message_id: message.message_id,
                         content: message.content.clone(),
-                        author_id: message.author.id,
+                        author_id: message.author_id,
                         channel_id: message.channel_id,
-                        guild_id: message.guild_id,
+                        community_id: message.community_id,
                         timestamp: Utc::now(),
                     };
 
@@ -218,9 +219,9 @@ impl ModDirectorPipeline {
     /// Handle warning escalation for a violation.
     async fn handle_warning_escalation(
         &self,
-        guild_id: serenity::model::id::GuildId,
-        user_id: serenity::model::id::UserId,
-        message_id: serenity::model::id::MessageId,
+        community_id: u64,
+        user_id: u64,
+        message_id: u64,
         reason: &str,
         severity: &SeverityLevel,
         detection_type: &str,
@@ -237,30 +238,30 @@ impl ModDirectorPipeline {
 
         let warning_level = warning_system
             .record_violation(
-                user_id.get(),
-                guild_id.get(),
-                message_id.get(),
+                user_id,
+                community_id,
+                message_id,
                 reason,
                 severity_str,
                 detection_type,
             )
             .await?;
 
-        // Queue the appropriate Discord action
-        self.discord_client
-            .queue_warning_action(GuildId::new(guild_id.get()), user_id, warning_level, reason)
+        // Execute the appropriate platform action
+        self.platform
+            .execute_warning_action(community_id, user_id, &warning_level, reason)
             .await?;
 
         // If user was kicked, mark them as kicked for future escalation
         if warning_level == crate::warnings::WarningLevel::Kick {
             warning_system
-                .mark_kicked(user_id.get(), guild_id.get())
+                .mark_kicked(user_id, community_id)
                 .await?;
         }
 
         tracing::info!(
-            user_id = %user_id,
-            guild_id = %guild_id,
+            user_id = user_id,
+            community_id = community_id,
             warning_level = ?warning_level,
             "Warning escalation applied"
         );
@@ -272,9 +273,9 @@ impl ModDirectorPipeline {
     /// This is used when we want to accumulate violations and send a summarized notification.
     async fn handle_warning_escalation_silent(
         &self,
-        guild_id: serenity::model::id::GuildId,
-        user_id: serenity::model::id::UserId,
-        message_id: serenity::model::id::MessageId,
+        community_id: u64,
+        user_id: u64,
+        message_id: u64,
         reason: &str,
         severity: &SeverityLevel,
         detection_type: &str,
@@ -291,9 +292,9 @@ impl ModDirectorPipeline {
 
         let warning_level = warning_system
             .record_violation(
-                user_id.get(),
-                guild_id.get(),
-                message_id.get(),
+                user_id,
+                community_id,
+                message_id,
                 reason,
                 severity_str,
                 detection_type,
@@ -303,13 +304,13 @@ impl ModDirectorPipeline {
         // If user was kicked, mark them as kicked for future escalation
         if warning_level == crate::warnings::WarningLevel::Kick {
             warning_system
-                .mark_kicked(user_id.get(), guild_id.get())
+                .mark_kicked(user_id, community_id)
                 .await?;
         }
 
         tracing::debug!(
-            user_id = %user_id,
-            guild_id = %guild_id,
+            user_id = user_id,
+            community_id = community_id,
             warning_level = ?warning_level,
             "Warning recorded (silent)"
         );
@@ -357,12 +358,12 @@ impl ModDirectorPipeline {
         tracing::debug!(count = messages.len(), "Flushing buffer to Gemini");
 
         // Get channel ID from first message for context
-        let channel_id = messages.first().map(|m| m.channel_id.get()).unwrap_or(0);
+        let channel_id = messages.first().map(|m| m.channel_id).unwrap_or(0);
 
         // Get guild_id and server config
-        let guild_id = messages.first().and_then(|m| m.guild_id);
+        let guild_id = messages.first().and_then(|m| m.community_id);
         let server_config = if let Some(gid) = guild_id {
-            self.get_server_config(gid.get()).await
+            self.get_server_config(gid).await
         } else {
             crate::database::ServerConfig::default()
         };
@@ -371,20 +372,20 @@ impl ModDirectorPipeline {
         let server_rules = if let Some(rules_engine) = &self.rules_engine {
             // Extract guild_id from first message
             if let Some(guild_id) = guild_id {
-                match rules_engine.get_rules(guild_id.get()).await {
+                match rules_engine.get_rules(guild_id).await {
                     Ok(Some(rules)) => {
                         tracing::debug!(
-                            guild_id = guild_id.get(),
+                            community_id = guild_id,
                             "Using server-specific rules for analysis"
                         );
                         Some(rules.rules_text)
                     }
                     Ok(None) => {
-                        tracing::debug!(guild_id = guild_id.get(), "No server rules configured");
+                        tracing::debug!(community_id = guild_id, "No server rules configured");
                         None
                     }
                     Err(e) => {
-                        tracing::warn!(guild_id = guild_id.get(), error = %e, "Failed to fetch server rules");
+                        tracing::warn!(community_id = guild_id, error = %e, "Failed to fetch server rules");
                         None
                     }
                 }
@@ -434,9 +435,8 @@ impl ModDirectorPipeline {
                     HashMap::new();
                 let mut user_warning_levels: HashMap<u64, crate::warnings::WarningLevel> =
                     HashMap::new();
-                let mut user_channel_ids: HashMap<u64, serenity::model::id::ChannelId> =
-                    HashMap::new();
-                let mut user_guild_ids: HashMap<u64, serenity::model::id::GuildId> = HashMap::new();
+                let mut user_channel_ids: HashMap<u64, u64> = HashMap::new();
+                let mut user_community_ids: HashMap<u64, u64> = HashMap::new();
 
                 for violation in response.violations {
                     // Find the original message
@@ -472,22 +472,22 @@ impl ModDirectorPipeline {
                         .build()?;
 
                     // Queue message deletion (but not individual notification)
-                    self.discord_client
-                        .queue_delete_message(original.channel_id, original.message_id)
+                    self.platform
+                        .delete_message(original.channel_id, original.message_id)
                         .await?;
 
-                    let user_id = original.author_id.get();
+                    let user_id = original.author_id;
                     user_violations.entry(user_id).or_default().push(report);
                     user_channel_ids.insert(user_id, original.channel_id);
-                    if let Some(guild_id) = original.guild_id {
-                        user_guild_ids.insert(user_id, guild_id);
+                    if let Some(community_id) = original.community_id {
+                        user_community_ids.insert(user_id, community_id);
                     }
 
                     // Record violation and get warning level
-                    if let Some(guild_id) = original.guild_id {
+                    if let Some(community_id) = original.community_id {
                         let warning_level = self
                             .handle_warning_escalation_silent(
-                                guild_id,
+                                community_id,
                                 original.author_id,
                                 original.message_id,
                                 &violation.reason,
@@ -507,7 +507,7 @@ impl ModDirectorPipeline {
 
                         // Broadcast violation event to WebSocket clients
                         self.broadcast_violation_event(
-                            guild_id.get(),
+                            community_id,
                             user_id,
                             match severity {
                                 SeverityLevel::High => "high",
@@ -547,35 +547,35 @@ impl ModDirectorPipeline {
                         .unwrap_or(crate::warnings::WarningLevel::Warning);
 
                     // Queue the warning action (timeout/kick/ban)
-                    if let Some(guild_id) = user_guild_ids.get(&user_id) {
+                    if let Some(community_id) = user_community_ids.get(&user_id) {
                         let first_reason = violations
                             .first()
                             .map(|v| v.reason.as_str())
                             .unwrap_or("Multiple violations");
-                        self.discord_client
-                            .queue_warning_action(
-                                *guild_id,
-                                serenity::model::id::UserId::new(user_id),
-                                warning_level.clone(),
+                        self.platform
+                            .execute_warning_action(
+                                *community_id,
+                                user_id,
+                                &warning_level,
                                 first_reason,
                             )
                             .await?;
                     }
 
                     // Queue summarized notification
-                    self.discord_client
-                        .queue_summary_notification(
+                    self.platform
+                        .send_summary_notification(
                             channel_id,
-                            serenity::model::id::UserId::new(user_id),
-                            violations,
-                            warning_level,
+                            user_id,
+                            &violations,
+                            &warning_level,
                         )
                         .await?;
 
                     tracing::info!(user_id = user_id, "Sent summarized violation notification");
                 }
 
-                self.discord_client.process_queue().await?;
+                self.platform.process_queue().await?;
             }
             Err(e) => {
                 tracing::error!(error = %e, "Gemini analysis failed, returning messages to buffer");
@@ -612,62 +612,7 @@ impl ModDirectorPipeline {
     }
 }
 
-/// Serenity event handler that routes messages to the pipeline.
-pub struct MurdochHandler {
-    pipeline: Arc<ModDirectorPipeline>,
-}
 
-impl MurdochHandler {
-    /// Create a new handler with the given pipeline.
-    pub fn new(pipeline: ModDirectorPipeline) -> Self {
-        Self {
-            pipeline: Arc::new(pipeline),
-        }
-    }
-
-    /// Create a new handler with a shared pipeline.
-    pub fn with_shared_pipeline(pipeline: Arc<ModDirectorPipeline>) -> Self {
-        Self { pipeline }
-    }
-
-    /// Get a reference to the pipeline.
-    pub fn pipeline(&self) -> &ModDirectorPipeline {
-        &self.pipeline
-    }
-}
-
-#[async_trait]
-impl EventHandler for MurdochHandler {
-    async fn message(&self, _ctx: Context, msg: Message) {
-        tracing::debug!(
-            message_id = %msg.id,
-            author = %msg.author.name,
-            content = %msg.content,
-            "Received message"
-        );
-
-        // Ignore bot messages
-        if msg.author.bot {
-            tracing::debug!("Ignoring bot message");
-            return;
-        }
-
-        tracing::info!(
-            message_id = %msg.id,
-            author = %msg.author.name,
-            channel_id = %msg.channel_id,
-            "Processing message"
-        );
-
-        if let Err(e) = self.pipeline.process_message(&msg).await {
-            tracing::error!(error = %e, message_id = %msg.id, "Failed to process message");
-        }
-    }
-
-    async fn ready(&self, _ctx: Context, ready: Ready) {
-        tracing::info!(user = %ready.user.name, "Murdoch bot connected");
-    }
-}
 
 /// Spawn a background task to check for timeout flushes.
 pub fn spawn_flush_task(pipeline: Arc<ModDirectorPipeline>) {
@@ -689,12 +634,29 @@ pub fn spawn_flush_task(pipeline: Arc<ModDirectorPipeline>) {
 #[cfg(test)]
 mod tests {
     use crate::buffer::MessageBuffer;
-    use crate::discord::DiscordClient;
     use crate::filter::{PatternSet, RegexFilter};
     use crate::models::FilterResult;
     use crate::pipeline::ModDirectorPipeline;
-    use serenity::http::Http;
+    use crate::platform::{PlatformAdapter, IncomingMessage, PlatformUserInfo};
+    use crate::error::Result;
+    use crate::models::ViolationReport;
+    use crate::warnings::WarningLevel;
+    use async_trait::async_trait;
     use std::sync::Arc;
+
+    struct MockAdapter;
+
+    #[async_trait]
+    impl PlatformAdapter for MockAdapter {
+        fn platform_name(&self) -> &'static str { "mock" }
+        async fn delete_message(&self, _channel_id: u64, _message_id: u64) -> Result<()> { Ok(()) }
+        async fn send_notification(&self, _channel_id: u64, _content: &str) -> Result<()> { Ok(()) }
+        async fn send_violation_notification(&self, _channel_id: u64, _report: &ViolationReport) -> Result<()> { Ok(()) }
+        async fn timeout_user(&self, _community_id: u64, _user_id: u64, _duration_secs: u64, _reason: &str) -> Result<()> { Ok(()) }
+        async fn kick_user(&self, _community_id: u64, _user_id: u64, _reason: &str) -> Result<()> { Ok(()) }
+        async fn ban_user(&self, _community_id: u64, _user_id: u64, _reason: &str) -> Result<()> { Ok(()) }
+        async fn process_queue(&self) -> Result<()> { Ok(()) }
+    }
 
     fn test_pipeline() -> ModDirectorPipeline {
         let patterns =
@@ -703,12 +665,9 @@ mod tests {
 
         let regex_filter = RegexFilter::new(patterns);
         let message_buffer = MessageBuffer::with_config(10, 30);
+        let platform = Arc::new(MockAdapter);
 
-        // Create a dummy HTTP client (won't be used in tests)
-        let http = Arc::new(Http::new("dummy_token"));
-        let discord_client = DiscordClient::new(http, Some(456));
-
-        ModDirectorPipeline::new(regex_filter, message_buffer, None, discord_client)
+        ModDirectorPipeline::new(regex_filter, message_buffer, None, platform)
     }
 
     #[test]
@@ -743,12 +702,28 @@ mod tests {
 #[cfg(test)]
 mod property_tests {
     use crate::buffer::MessageBuffer;
-    use crate::discord::DiscordClient;
     use crate::filter::{PatternSet, RegexFilter};
     use crate::pipeline::ModDirectorPipeline;
+    use crate::platform::{PlatformAdapter};
+    use crate::error::Result;
+    use crate::models::ViolationReport;
+    use async_trait::async_trait;
     use proptest::prelude::*;
-    use serenity::http::Http;
     use std::sync::Arc;
+
+    struct MockAdapter;
+
+    #[async_trait]
+    impl PlatformAdapter for MockAdapter {
+        fn platform_name(&self) -> &'static str { "mock" }
+        async fn delete_message(&self, _channel_id: u64, _message_id: u64) -> Result<()> { Ok(()) }
+        async fn send_notification(&self, _channel_id: u64, _content: &str) -> Result<()> { Ok(()) }
+        async fn send_violation_notification(&self, _channel_id: u64, _report: &ViolationReport) -> Result<()> { Ok(()) }
+        async fn timeout_user(&self, _community_id: u64, _user_id: u64, _duration_secs: u64, _reason: &str) -> Result<()> { Ok(()) }
+        async fn kick_user(&self, _community_id: u64, _user_id: u64, _reason: &str) -> Result<()> { Ok(()) }
+        async fn ban_user(&self, _community_id: u64, _user_id: u64, _reason: &str) -> Result<()> { Ok(()) }
+        async fn process_queue(&self) -> Result<()> { Ok(()) }
+    }
 
     fn test_pipeline_with_gemini(gemini_available: bool) -> ModDirectorPipeline {
         let patterns =
@@ -756,11 +731,9 @@ mod property_tests {
 
         let regex_filter = RegexFilter::new(patterns);
         let message_buffer = MessageBuffer::with_config(10, 30);
+        let platform = Arc::new(MockAdapter);
 
-        let http = Arc::new(Http::new("dummy_token"));
-        let discord_client = DiscordClient::new(http, Some(456));
-
-        let pipeline = ModDirectorPipeline::new(regex_filter, message_buffer, None, discord_client);
+        let pipeline = ModDirectorPipeline::new(regex_filter, message_buffer, None, platform);
 
         // Set initial availability synchronously via internal state
         // (In real code, this would be set based on actual API availability)

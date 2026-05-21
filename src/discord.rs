@@ -1,12 +1,12 @@
-
-
-
-
+//! Discord platform adapter.
+//!
+//! Implements the `PlatformAdapter` trait for Discord via the Serenity library.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serenity::http::Http;
 use serenity::model::id::{ChannelId, GuildId, MessageId, RoleId, UserId};
@@ -16,6 +16,7 @@ use tokio::sync::Mutex;
 
 use crate::error::{MurdochError, Result};
 use crate::models::{DetectionLayer, SeverityLevel, ViolationReport};
+use crate::platform::PlatformAdapter;
 use crate::warnings::WarningLevel;
 
 
@@ -29,30 +30,30 @@ pub struct DiscordClient {
 #[derive(Debug, Clone)]
 pub enum PendingAction {
     DeleteMessage {
-        channel_id: ChannelId,
-        message_id: MessageId,
+        channel_id: u64,
+        message_id: u64,
     },
     SendNotification {
         report: ViolationReport,
     },
     SendSummaryNotification {
-        channel_id: ChannelId,
+        channel_id: u64,
         content: serde_json::Value,
     },
     TimeoutUser {
-        guild_id: GuildId,
-        user_id: UserId,
+        guild_id: u64,
+        user_id: u64,
         duration_secs: u64,
         reason: String,
     },
     KickUser {
-        guild_id: GuildId,
-        user_id: UserId,
+        guild_id: u64,
+        user_id: u64,
         reason: String,
     },
     BanUser {
-        guild_id: GuildId,
-        user_id: UserId,
+        guild_id: u64,
+        user_id: u64,
         reason: String,
     },
 }
@@ -67,27 +68,25 @@ impl DiscordClient {
         }
     }
 
-    
+    /// Queue a violation for processing: deletes the message and sends a notification.
     pub async fn handle_violation(&self, report: ViolationReport) -> Result<()> {
         let mut queue = self.action_queue.lock().await;
 
-        
         queue.push_back(PendingAction::DeleteMessage {
             channel_id: report.channel_id,
             message_id: report.message_id,
         });
 
-        
         queue.push_back(PendingAction::SendNotification { report });
 
         Ok(())
     }
 
-    
+    /// Queue a message deletion.
     pub async fn queue_delete_message(
         &self,
-        channel_id: ChannelId,
-        message_id: MessageId,
+        channel_id: u64,
+        message_id: u64,
     ) -> Result<()> {
         let mut queue = self.action_queue.lock().await;
         queue.push_back(PendingAction::DeleteMessage {
@@ -137,27 +136,25 @@ impl DiscordClient {
                 message_id,
             } => {
                 self.http
-                    .delete_message(*channel_id, *message_id, Some("Moderation violation"))
+                    .delete_message(ChannelId::new(*channel_id), MessageId::new(*message_id), Some("Moderation violation"))
                     .await
-                    .map_err(|e| MurdochError::DiscordApi(Box::new(e)))?;
+                    .map_err(|e| MurdochError::PlatformApi(format!("Failed to delete message: {}", e)))?;
             }
             PendingAction::SendNotification { report } => {
-                
                 let content = self.build_notification(report);
                 self.http
-                    .send_message(report.channel_id, vec![], &content)
+                    .send_message(ChannelId::new(report.channel_id), vec![], &content)
                     .await
-                    .map_err(|e| MurdochError::DiscordApi(Box::new(e)))?;
+                    .map_err(|e| MurdochError::PlatformApi(format!("Failed to send notification: {}", e)))?;
             }
             PendingAction::SendSummaryNotification {
                 channel_id,
                 content,
             } => {
-                
                 self.http
-                    .send_message(*channel_id, vec![], content)
+                    .send_message(ChannelId::new(*channel_id), vec![], content)
                     .await
-                    .map_err(|e| MurdochError::DiscordApi(Box::new(e)))?;
+                    .map_err(|e| MurdochError::PlatformApi(format!("Failed to send summary: {}", e)))?;
             }
             PendingAction::TimeoutUser {
                 guild_id,
@@ -176,13 +173,13 @@ impl DiscordClient {
                     .audit_log_reason(reason);
 
                 self.http
-                    .edit_member(*guild_id, *user_id, &edit_member, Some(reason))
+                    .edit_member(GuildId::new(*guild_id), UserId::new(*user_id), &edit_member, Some(reason))
                     .await
-                    .map_err(|e| MurdochError::DiscordApi(Box::new(e)))?;
+                    .map_err(|e| MurdochError::PlatformApi(format!("Failed to timeout user: {}", e)))?;
 
                 tracing::info!(
-                    guild_id = %guild_id,
-                    user_id = %user_id,
+                    guild_id = guild_id,
+                    user_id = user_id,
                     duration_secs = duration_secs,
                     "User timed out"
                 );
@@ -193,13 +190,13 @@ impl DiscordClient {
                 reason,
             } => {
                 self.http
-                    .kick_member(*guild_id, *user_id, Some(reason))
+                    .kick_member(GuildId::new(*guild_id), UserId::new(*user_id), Some(reason))
                     .await
-                    .map_err(|e| MurdochError::DiscordApi(Box::new(e)))?;
+                    .map_err(|e| MurdochError::PlatformApi(format!("Failed to kick user: {}", e)))?;
 
                 tracing::info!(
-                    guild_id = %guild_id,
-                    user_id = %user_id,
+                    guild_id = guild_id,
+                    user_id = user_id,
                     "User kicked"
                 );
             }
@@ -209,13 +206,13 @@ impl DiscordClient {
                 reason,
             } => {
                 self.http
-                    .ban_user(*guild_id, *user_id, 0, Some(reason))
+                    .ban_user(GuildId::new(*guild_id), UserId::new(*user_id), 0, Some(reason))
                     .await
-                    .map_err(|e| MurdochError::DiscordApi(Box::new(e)))?;
+                    .map_err(|e| MurdochError::PlatformApi(format!("Failed to ban user: {}", e)))?;
 
                 tracing::info!(
-                    guild_id = %guild_id,
-                    user_id = %user_id,
+                    guild_id = guild_id,
+                    user_id = user_id,
                     "User banned"
                 );
             }
@@ -269,11 +266,11 @@ impl DiscordClient {
         serde_json::json!({ "content": content })
     }
 
-    
+    /// Build a summary notification for multiple violations.
     pub fn build_summary_notification(
         &self,
-        user_id: UserId,
-        channel_id: ChannelId,
+        user_id: u64,
+        channel_id: u64,
         violations: &[ViolationReport],
         action_taken: &WarningLevel,
     ) -> serde_json::Value {
@@ -293,7 +290,6 @@ impl DiscordClient {
             WarningLevel::Ban => "🔨",
         };
 
-        
         let highest_severity = violations
             .iter()
             .map(|v| &v.severity)
@@ -318,7 +314,6 @@ impl DiscordClient {
             String::new()
         };
 
-        
         let violations_list: Vec<String> = violations
             .iter()
             .enumerate()
@@ -363,11 +358,11 @@ impl DiscordClient {
         serde_json::json!({ "content": content })
     }
 
-    
+    /// Queue a summarized notification for multiple violations by the same user.
     pub async fn queue_summary_notification(
         &self,
-        channel_id: ChannelId,
-        user_id: UserId,
+        channel_id: u64,
+        user_id: u64,
         violations: Vec<ViolationReport>,
         action_taken: WarningLevel,
     ) -> Result<()> {
@@ -391,8 +386,8 @@ impl DiscordClient {
     
     pub async fn queue_warning_action(
         &self,
-        guild_id: GuildId,
-        user_id: UserId,
+        guild_id: u64,
+        user_id: u64,
         warning_level: WarningLevel,
         reason: &str,
     ) -> Result<()> {
@@ -445,9 +440,9 @@ impl DiscordClient {
 
 
 pub struct ViolationReportBuilder {
-    message_id: Option<MessageId>,
-    author_id: Option<UserId>,
-    channel_id: Option<ChannelId>,
+    message_id: Option<u64>,
+    author_id: Option<u64>,
+    channel_id: Option<u64>,
     reason: Option<String>,
     severity: Option<SeverityLevel>,
     detection_layer: Option<DetectionLayer>,
@@ -470,55 +465,46 @@ impl ViolationReportBuilder {
         }
     }
 
-    
-    pub fn message_id(mut self, id: MessageId) -> Self {
+    pub fn message_id(mut self, id: u64) -> Self {
         self.message_id = Some(id);
         self
     }
 
-    
-    pub fn author_id(mut self, id: UserId) -> Self {
+    pub fn author_id(mut self, id: u64) -> Self {
         self.author_id = Some(id);
         self
     }
 
-    
-    pub fn channel_id(mut self, id: ChannelId) -> Self {
+    pub fn channel_id(mut self, id: u64) -> Self {
         self.channel_id = Some(id);
         self
     }
 
-    
     pub fn reason(mut self, reason: impl Into<String>) -> Self {
         self.reason = Some(reason.into());
         self
     }
 
-    
     pub fn severity(mut self, severity: SeverityLevel) -> Self {
         self.severity = Some(severity);
         self
     }
 
-    
     pub fn detection_layer(mut self, layer: DetectionLayer) -> Self {
         self.detection_layer = Some(layer);
         self
     }
 
-    
     pub fn content(mut self, content: impl Into<String>) -> Self {
         self.content = Some(content.into());
         self
     }
 
-    
     pub fn timestamp(mut self, ts: DateTime<Utc>) -> Self {
         self.timestamp = Some(ts);
         self
     }
 
-    
     pub fn build(self) -> Result<ViolationReport> {
         let content = self
             .content
@@ -565,11 +551,153 @@ pub fn hash_content(content: &str) -> String {
     hex::encode(&result[..8])
 }
 
+// --- PlatformAdapter implementation ---
+
+#[async_trait]
+impl PlatformAdapter for DiscordClient {
+    fn platform_name(&self) -> &'static str {
+        "discord"
+    }
+
+    async fn delete_message(&self, channel_id: u64, message_id: u64) -> Result<()> {
+        self.queue_delete_message(channel_id, message_id).await
+    }
+
+    async fn send_notification(&self, channel_id: u64, content: &str) -> Result<()> {
+        let json_content = serde_json::json!({ "content": content });
+        self.http
+            .send_message(ChannelId::new(channel_id), vec![], &json_content)
+            .await
+            .map_err(|e| MurdochError::PlatformApi(format!("Failed to send notification: {}", e)))?;
+        Ok(())
+    }
+
+    async fn send_violation_notification(
+        &self,
+        _channel_id: u64,
+        report: &ViolationReport,
+    ) -> Result<()> {
+        let content = self.build_notification(report);
+        self.http
+            .send_message(ChannelId::new(report.channel_id), vec![], &content)
+            .await
+            .map_err(|e| MurdochError::PlatformApi(format!("Failed to send violation notification: {}", e)))?;
+        Ok(())
+    }
+
+    async fn timeout_user(
+        &self,
+        community_id: u64,
+        user_id: u64,
+        duration_secs: u64,
+        reason: &str,
+    ) -> Result<()> {
+        let mut queue = self.action_queue.lock().await;
+        queue.push_back(PendingAction::TimeoutUser {
+            guild_id: community_id,
+            user_id,
+            duration_secs,
+            reason: reason.to_string(),
+        });
+        Ok(())
+    }
+
+    async fn kick_user(&self, community_id: u64, user_id: u64, reason: &str) -> Result<()> {
+        let mut queue = self.action_queue.lock().await;
+        queue.push_back(PendingAction::KickUser {
+            guild_id: community_id,
+            user_id,
+            reason: reason.to_string(),
+        });
+        Ok(())
+    }
+
+    async fn ban_user(&self, community_id: u64, user_id: u64, reason: &str) -> Result<()> {
+        let mut queue = self.action_queue.lock().await;
+        queue.push_back(PendingAction::BanUser {
+            guild_id: community_id,
+            user_id,
+            reason: reason.to_string(),
+        });
+        Ok(())
+    }
+
+    async fn process_queue(&self) -> Result<()> {
+        self.process_queue().await
+    }
+}
+
+/// Serenity event handler that routes messages to the pipeline.
+pub struct MurdochHandler {
+    pipeline: Arc<crate::pipeline::ModDirectorPipeline>,
+}
+
+impl MurdochHandler {
+    /// Create a new handler with the given pipeline.
+    pub fn new(pipeline: crate::pipeline::ModDirectorPipeline) -> Self {
+        Self {
+            pipeline: Arc::new(pipeline),
+        }
+    }
+
+    /// Create a new handler with a shared pipeline.
+    pub fn with_shared_pipeline(pipeline: Arc<crate::pipeline::ModDirectorPipeline>) -> Self {
+        Self { pipeline }
+    }
+
+    /// Get a reference to the pipeline.
+    pub fn pipeline(&self) -> &crate::pipeline::ModDirectorPipeline {
+        &self.pipeline
+    }
+}
+
+#[async_trait]
+impl serenity::client::EventHandler for MurdochHandler {
+    async fn message(&self, _ctx: serenity::client::Context, msg: serenity::model::channel::Message) {
+        tracing::debug!(
+            message_id = %msg.id,
+            author = %msg.author.name,
+            content = %msg.content,
+            "Received message"
+        );
+
+        // Ignore bot messages
+        if msg.author.bot {
+            tracing::debug!("Ignoring bot message");
+            return;
+        }
+
+        tracing::info!(
+            message_id = %msg.id,
+            author = %msg.author.name,
+            channel_id = %msg.channel_id,
+            "Processing message"
+        );
+
+        let incoming = crate::platform::IncomingMessage {
+            message_id: msg.id.get(),
+            content: msg.content.clone(),
+            author_id: msg.author.id.get(),
+            author_name: msg.author.name.clone(),
+            channel_id: msg.channel_id.get(),
+            community_id: msg.guild_id.map(|id| id.get()),
+            reply_to_author_id: msg.referenced_message.as_ref().map(|m| m.author.id.get()),
+        };
+
+        if let Err(e) = self.pipeline.process_message(&incoming).await {
+            tracing::error!(error = %e, message_id = %msg.id, "Failed to process message");
+        }
+    }
+
+    async fn ready(&self, _ctx: serenity::client::Context, ready: serenity::model::gateway::Ready) {
+        tracing::info!(user = %ready.user.name, "Murdoch bot connected");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::discord::{hash_content, ViolationReportBuilder};
     use crate::models::{DetectionLayer, SeverityLevel};
-    use serenity::model::id::{ChannelId, MessageId, UserId};
 
     #[test]
     fn hash_content_deterministic() {
@@ -594,9 +722,9 @@ mod tests {
     #[test]
     fn builder_creates_complete_report() {
         let report = ViolationReportBuilder::new()
-            .message_id(MessageId::new(1))
-            .author_id(UserId::new(2))
-            .channel_id(ChannelId::new(3))
+            .message_id(1)
+            .author_id(2)
+            .channel_id(3)
             .reason("test reason")
             .severity(SeverityLevel::High)
             .detection_layer(DetectionLayer::RegexFilter)
@@ -604,9 +732,9 @@ mod tests {
             .build()
             .expect("should build");
 
-        assert_eq!(report.message_id, MessageId::new(1));
-        assert_eq!(report.author_id, UserId::new(2));
-        assert_eq!(report.channel_id, ChannelId::new(3));
+        assert_eq!(report.message_id, 1);
+        assert_eq!(report.author_id, 2);
+        assert_eq!(report.channel_id, 3);
         assert_eq!(report.reason, "test reason");
         assert_eq!(report.severity, SeverityLevel::High);
         assert_eq!(report.detection_layer, DetectionLayer::RegexFilter);
@@ -622,9 +750,9 @@ mod tests {
     #[test]
     fn high_severity_requires_mention() {
         let report = ViolationReportBuilder::new()
-            .message_id(MessageId::new(1))
-            .author_id(UserId::new(2))
-            .channel_id(ChannelId::new(3))
+            .message_id(1)
+            .author_id(2)
+            .channel_id(3)
             .reason("test")
             .severity(SeverityLevel::High)
             .detection_layer(DetectionLayer::RegexFilter)
@@ -638,9 +766,9 @@ mod tests {
     #[test]
     fn medium_severity_no_mention() {
         let report = ViolationReportBuilder::new()
-            .message_id(MessageId::new(1))
-            .author_id(UserId::new(2))
-            .channel_id(ChannelId::new(3))
+            .message_id(1)
+            .author_id(2)
+            .channel_id(3)
             .reason("test")
             .severity(SeverityLevel::Medium)
             .detection_layer(DetectionLayer::RegexFilter)
@@ -658,7 +786,6 @@ mod property_tests {
     use crate::models::{DetectionLayer, SeverityLevel, ViolationReport};
     use chrono::Utc;
     use proptest::prelude::*;
-    use serenity::model::id::{ChannelId, MessageId, UserId};
 
     fn arb_severity() -> impl Strategy<Value = SeverityLevel> {
         prop_oneof![
@@ -688,9 +815,9 @@ mod property_tests {
             .prop_map(
                 |(msg_id, author_id, channel_id, reason, severity, layer, content)| {
                     ViolationReportBuilder::new()
-                        .message_id(MessageId::new(msg_id))
-                        .author_id(UserId::new(author_id))
-                        .channel_id(ChannelId::new(channel_id))
+                        .message_id(msg_id)
+                        .author_id(author_id)
+                        .channel_id(channel_id)
                         .reason(reason)
                         .severity(severity)
                         .detection_layer(layer)
@@ -705,14 +832,8 @@ mod property_tests {
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(100))]
 
-        
-        
-        
-        
-        
         #[test]
         fn prop_violation_queues_delete_action(report in arb_violation_report()) {
-            
             let action = PendingAction::DeleteMessage {
                 channel_id: report.channel_id,
                 message_id: report.message_id,
@@ -727,32 +848,19 @@ mod property_tests {
             }
         }
 
-        
-        
-        
-        
-        
         #[test]
         fn prop_violation_report_completeness(report in arb_violation_report()) {
-            
             prop_assert!(!report.reason.is_empty(), "Reason must not be empty");
             prop_assert!(!report.content_hash.is_empty(), "Content hash must not be empty");
             prop_assert_eq!(report.content_hash.len(), 16, "Content hash should be 16 hex chars");
 
-            
             prop_assert!(report.is_complete(), "Report should be complete");
 
-            
-            prop_assert!(report.message_id.get() > 0);
-            prop_assert!(report.author_id.get() > 0);
-            prop_assert!(report.channel_id.get() > 0);
+            prop_assert!(report.message_id > 0);
+            prop_assert!(report.author_id > 0);
+            prop_assert!(report.channel_id > 0);
         }
 
-        
-        
-        
-        
-        
         #[test]
         fn prop_high_severity_requires_mention(
             msg_id in 1u64..1000000,
@@ -763,9 +871,9 @@ mod property_tests {
             content in "[a-zA-Z0-9 ]{1,100}",
         ) {
             let high_report = ViolationReportBuilder::new()
-                .message_id(MessageId::new(msg_id))
-                .author_id(UserId::new(author_id))
-                .channel_id(ChannelId::new(channel_id))
+                .message_id(msg_id)
+                .author_id(author_id)
+                .channel_id(channel_id)
                 .reason(reason.clone())
                 .severity(SeverityLevel::High)
                 .detection_layer(layer)
@@ -774,9 +882,9 @@ mod property_tests {
                 .expect("should build");
 
             let medium_report = ViolationReportBuilder::new()
-                .message_id(MessageId::new(msg_id))
-                .author_id(UserId::new(author_id))
-                .channel_id(ChannelId::new(channel_id))
+                .message_id(msg_id)
+                .author_id(author_id)
+                .channel_id(channel_id)
                 .reason(reason.clone())
                 .severity(SeverityLevel::Medium)
                 .detection_layer(layer)
@@ -785,9 +893,9 @@ mod property_tests {
                 .expect("should build");
 
             let low_report = ViolationReportBuilder::new()
-                .message_id(MessageId::new(msg_id))
-                .author_id(UserId::new(author_id))
-                .channel_id(ChannelId::new(channel_id))
+                .message_id(msg_id)
+                .author_id(author_id)
+                .channel_id(channel_id)
                 .reason(reason)
                 .severity(SeverityLevel::Low)
                 .detection_layer(layer)

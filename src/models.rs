@@ -2,16 +2,15 @@
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use serenity::model::id::{ChannelId, GuildId, MessageId, UserId};
 
 
 #[derive(Debug, Clone)]
 pub struct BufferedMessage {
-    pub message_id: MessageId,
+    pub message_id: u64,
     pub content: String,
-    pub author_id: UserId,
-    pub channel_id: ChannelId,
-    pub guild_id: Option<GuildId>,
+    pub author_id: u64,
+    pub channel_id: u64,
+    pub community_id: Option<u64>,
     pub timestamp: DateTime<Utc>,
 }
 
@@ -26,6 +25,12 @@ pub struct Violation {
 
 
 
+/// Severity classification for detected violations.
+///
+/// Thresholds:
+///  - High:   score >= 0.7
+///  - Medium: score >= 0.4
+///  - Low:    score <  0.4
 
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,15 +41,6 @@ pub enum SeverityLevel {
 }
 
 impl SeverityLevel {
-    
-    
-    
-    
-    
-    
-    
-    
-    
     pub fn from_score(score: f32) -> Self {
         if score >= 0.7 {
             SeverityLevel::High
@@ -72,9 +68,9 @@ pub enum DetectionLayer {
 
 #[derive(Debug, Clone)]
 pub struct ViolationReport {
-    pub message_id: MessageId,
-    pub author_id: UserId,
-    pub channel_id: ChannelId,
+    pub message_id: u64,
+    pub author_id: u64,
+    pub channel_id: u64,
     pub reason: String,
     pub severity: SeverityLevel,
     pub detection_layer: DetectionLayer,
@@ -120,7 +116,6 @@ pub enum FlushTrigger {
 mod tests {
     use crate::models::{DetectionLayer, SeverityLevel, ViolationReport};
     use chrono::Utc;
-    use serenity::model::id::{ChannelId, MessageId, UserId};
 
     #[test]
     fn severity_from_score_high() {
@@ -146,9 +141,9 @@ mod tests {
     #[test]
     fn violation_report_completeness() {
         let report = ViolationReport {
-            message_id: MessageId::new(1),
-            author_id: UserId::new(2),
-            channel_id: ChannelId::new(3),
+            message_id: 1,
+            author_id: 2,
+            channel_id: 3,
             reason: "test reason".to_string(),
             severity: SeverityLevel::High,
             detection_layer: DetectionLayer::RegexFilter,
@@ -161,9 +156,9 @@ mod tests {
     #[test]
     fn violation_report_incomplete_empty_reason() {
         let report = ViolationReport {
-            message_id: MessageId::new(1),
-            author_id: UserId::new(2),
-            channel_id: ChannelId::new(3),
+            message_id: 1,
+            author_id: 2,
+            channel_id: 3,
             reason: "".to_string(),
             severity: SeverityLevel::High,
             detection_layer: DetectionLayer::RegexFilter,
@@ -176,9 +171,9 @@ mod tests {
     #[test]
     fn high_severity_requires_mention() {
         let report = ViolationReport {
-            message_id: MessageId::new(1),
-            author_id: UserId::new(2),
-            channel_id: ChannelId::new(3),
+            message_id: 1,
+            author_id: 2,
+            channel_id: 3,
             reason: "test".to_string(),
             severity: SeverityLevel::High,
             detection_layer: DetectionLayer::RegexFilter,
@@ -191,9 +186,9 @@ mod tests {
     #[test]
     fn medium_severity_no_mention() {
         let report = ViolationReport {
-            message_id: MessageId::new(1),
-            author_id: UserId::new(2),
-            channel_id: ChannelId::new(3),
+            message_id: 1,
+            author_id: 2,
+            channel_id: 3,
             reason: "test".to_string(),
             severity: SeverityLevel::Medium,
             detection_layer: DetectionLayer::RegexFilter,

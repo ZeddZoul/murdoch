@@ -156,15 +156,13 @@ mod tests {
     use crate::buffer::MessageBuffer;
     use crate::models::{BufferedMessage, FlushTrigger};
     use chrono::Utc;
-    use serenity::model::id::{ChannelId, MessageId, UserId};
-
-    fn test_message(id: u64) -> BufferedMessage {
+    fn create_mock_message(id: u64) -> BufferedMessage {
         BufferedMessage {
-            message_id: MessageId::new(id),
+            message_id: id,
             content: format!("test message {}", id),
-            author_id: UserId::new(100),
-            channel_id: ChannelId::new(200),
-            guild_id: None,
+            author_id: 1,
+            channel_id: 2,
+            community_id: None,
             timestamp: Utc::now(),
         }
     }
@@ -174,7 +172,7 @@ mod tests {
         let buffer = MessageBuffer::with_config(10, 30);
 
         for i in 1..10 {
-            let result = buffer.add(test_message(i));
+            let result = buffer.add(create_mock_message(i));
             assert!(result.is_none(), "Should not trigger at {} messages", i);
         }
     }
@@ -184,10 +182,10 @@ mod tests {
         let buffer = MessageBuffer::with_config(5, 30);
 
         for i in 1..5 {
-            buffer.add(test_message(i));
+            buffer.add(create_mock_message(i));
         }
 
-        let result = buffer.add(test_message(5));
+        let result = buffer.add(create_mock_message(5));
         assert_eq!(result, Some(FlushTrigger::CountThreshold));
     }
 
@@ -196,7 +194,7 @@ mod tests {
         let buffer = MessageBuffer::new();
 
         for i in 1..=5 {
-            buffer.add(test_message(i));
+            buffer.add(create_mock_message(i));
         }
 
         let messages = buffer.flush();
@@ -209,27 +207,27 @@ mod tests {
         let buffer = MessageBuffer::new();
 
         for i in 1..=3 {
-            buffer.add(test_message(i));
+            buffer.add(create_mock_message(i));
         }
 
         let messages = buffer.flush();
-        assert_eq!(messages[0].message_id, MessageId::new(1));
-        assert_eq!(messages[1].message_id, MessageId::new(2));
-        assert_eq!(messages[2].message_id, MessageId::new(3));
+        assert_eq!(messages[0].message_id, 1);
+        assert_eq!(messages[1].message_id, 2);
+        assert_eq!(messages[2].message_id, 3);
     }
 
     #[test]
     fn return_messages_prepends() {
         let buffer = MessageBuffer::new();
 
-        buffer.add(test_message(3));
-        buffer.return_messages(vec![test_message(1), test_message(2)]);
+        buffer.add(create_mock_message(3));
+        buffer.return_messages(vec![create_mock_message(1), create_mock_message(2)]);
 
         let messages = buffer.flush();
         assert_eq!(messages.len(), 3);
-        assert_eq!(messages[0].message_id, MessageId::new(1));
-        assert_eq!(messages[1].message_id, MessageId::new(2));
-        assert_eq!(messages[2].message_id, MessageId::new(3));
+        assert_eq!(messages[0].message_id, 1);
+        assert_eq!(messages[1].message_id, 2);
+        assert_eq!(messages[2].message_id, 3);
     }
 
     #[test]
@@ -241,7 +239,7 @@ mod tests {
     #[test]
     fn should_flush_returns_timeout_when_elapsed() {
         let buffer = MessageBuffer::with_config(10, 0); 
-        buffer.add(test_message(1));
+        buffer.add(create_mock_message(1));
 
         
         assert_eq!(buffer.should_flush(), Some(FlushTrigger::Timeout));
@@ -254,16 +252,14 @@ mod property_tests {
     use crate::models::BufferedMessage;
     use chrono::Utc;
     use proptest::prelude::*;
-    use serenity::model::id::{ChannelId, MessageId, UserId};
-
     fn arb_buffered_message() -> impl Strategy<Value = BufferedMessage> {
         (1u64..1000000, any::<String>(), 1u64..1000000, 1u64..1000000).prop_map(
             |(msg_id, content, author_id, channel_id)| BufferedMessage {
-                message_id: MessageId::new(msg_id),
+                message_id: msg_id,
                 content,
-                author_id: UserId::new(author_id),
-                channel_id: ChannelId::new(channel_id),
-                guild_id: None,
+                author_id,
+                channel_id,
+                community_id: None,
                 timestamp: Utc::now(),
             },
         )

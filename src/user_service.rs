@@ -226,12 +226,10 @@ impl UserService {
                     }
 
                     
-                    return Err(MurdochError::DiscordApi(Box::new(serenity::Error::Http(
-                        http_err,
-                    ))));
+                    return Err(MurdochError::PlatformApi(format!("Discord HTTP error: {}", http_err)));
                 }
                 Err(e) => {
-                    return Err(MurdochError::DiscordApi(Box::new(e)));
+                    return Err(MurdochError::PlatformApi(format!("Discord API error: {}", e)));
                 }
             }
         }

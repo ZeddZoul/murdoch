@@ -706,7 +706,7 @@ impl SlashCommandHandler {
                 if e.to_string().contains("already been acknowledged") {
                     Ok(())
                 } else {
-                    Err(MurdochError::DiscordApi(Box::new(e)))
+                    Err(MurdochError::PlatformApi(format!("Discord API error: {}", e)))
                 }
             }
         }

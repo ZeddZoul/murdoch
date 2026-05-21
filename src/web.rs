@@ -672,7 +672,7 @@ fn handle_error(
         | crate::error::MurdochError::InternalState(_)
         | crate::error::MurdochError::Backup(_) => StatusCode::SERVICE_UNAVAILABLE,
         crate::error::MurdochError::GeminiApi(_)
-        | crate::error::MurdochError::DiscordApi(_)
+        | crate::error::MurdochError::PlatformApi(_)
         | crate::error::MurdochError::Http(_) => StatusCode::BAD_GATEWAY,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };

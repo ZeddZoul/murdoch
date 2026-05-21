@@ -58,6 +58,18 @@ impl WarningLevel {
         }
     }
 
+    /// Returns a human-readable description of this warning level.
+    pub fn description(&self) -> &'static str {
+        match self {
+            Self::None => "No action taken",
+            Self::Warning => "Warning issued",
+            Self::ShortTimeout => "10-minute timeout",
+            Self::LongTimeout => "1-hour timeout",
+            Self::Kick => "Kicked from server",
+            Self::Ban => "Permanently banned",
+        }
+    }
+
     
     pub fn decay(self) -> Self {
         match self {
@@ -78,16 +90,7 @@ impl WarningLevel {
         }
     }
 
-    pub fn description(&self) -> &'static str {
-        match self {
-            Self::None => "No warnings",
-            Self::Warning => "Warning issued",
-            Self::ShortTimeout => "10-minute timeout",
-            Self::LongTimeout => "1-hour timeout",
-            Self::Kick => "Kicked from server",
-            Self::Ban => "Permanently banned",
-        }
-    }
+
 }
 
 #[derive(Debug, Clone)]

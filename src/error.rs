@@ -11,9 +11,9 @@ pub enum MurdochError {
     #[error("Gemini API error: {0}")]
     GeminiApi(String),
 
-    
-    #[error("Discord API error: {0}")]
-    DiscordApi(#[from] Box<serenity::Error>),
+    /// Platform API error (Discord, Telegram, Slack, etc.)
+    #[error("Platform API error: {0}")]
+    PlatformApi(String),
 
     
     #[error("Rate limited, retry after {retry_after_ms}ms")]
@@ -94,7 +94,7 @@ impl MurdochError {
                 );
             }
             
-            Self::GeminiApi(_) | Self::DiscordApi(_) | Self::Http(_) | Self::OAuth(_) => {
+            Self::GeminiApi(_) | Self::PlatformApi(_) | Self::Http(_) | Self::OAuth(_) => {
                 tracing::error!(
                     error = %self,
                     request_id = %context.request_id,
@@ -139,7 +139,7 @@ impl MurdochError {
     pub fn user_message(&self) -> &'static str {
         match self {
             Self::GeminiApi(_) => "AI service temporarily unavailable",
-            Self::DiscordApi(_) => "Discord service temporarily unavailable",
+            Self::PlatformApi(_) => "Platform service temporarily unavailable",
             Self::RateLimited { .. } => "Too many requests, please try again later",
             Self::Config(_) => "Service configuration error",
             Self::InternalState(_) => "Internal service error",

@@ -1,5 +1,3 @@
-
-
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -51,17 +49,14 @@ impl MurdochHandler {
 #[serenity::async_trait]
 impl EventHandler for MurdochHandler {
     async fn message(&self, ctx: Context, msg: serenity::model::channel::Message) {
-
         if msg.author.bot {
             return;
         }
 
         let guild_id = msg.guild_id.map(|g| g.get()).unwrap_or(0);
 
-
         self.state.metrics.record_message(guild_id).await;
 
-       
         if let Some(trigger) = self
             .state
             .raid_detector
@@ -75,15 +70,13 @@ impl EventHandler for MurdochHandler {
                 "User spam detected - timing out user"
             );
 
-       
             if let Some(guild) = msg.guild_id {
                 if let Ok(mut member) = guild.member(&ctx.http, msg.author.id).await {
                     use chrono::Utc;
                     use serenity::model::Timestamp;
-                    let timeout_until = Timestamp::from_unix_timestamp(
-                        Utc::now().timestamp() + 600, 
-                    )
-                    .unwrap_or_else(|_| Timestamp::now());
+                    let timeout_until =
+                        Timestamp::from_unix_timestamp(Utc::now().timestamp() + 600)
+                            .unwrap_or_else(|_| Timestamp::now());
                     if let Err(e) = member
                         .disable_communication_until_datetime(&ctx.http, timeout_until)
                         .await
@@ -97,9 +90,8 @@ impl EventHandler for MurdochHandler {
                     }
                 }
             }
-            return; 
+            return;
         }
-
 
         if let Some(trigger) = self
             .state
@@ -114,8 +106,17 @@ impl EventHandler for MurdochHandler {
             );
         }
 
-   
-        if let Err(e) = self.state.pipeline.process_message(&msg).await {
+        let incoming = murdoch::platform::IncomingMessage {
+            message_id: msg.id.get(),
+            content: msg.content.clone(),
+            author_id: msg.author.id.get(),
+            author_name: msg.author.name.clone(),
+            channel_id: msg.channel_id.get(),
+            community_id: msg.guild_id.map(|id| id.get()),
+            reply_to_author_id: msg.referenced_message.as_ref().map(|m| m.author.id.get()),
+        };
+
+        if let Err(e) = self.state.pipeline.process_message(&incoming).await {
             tracing::error!(error = %e, message_id = %msg.id, "Failed to process message");
         }
     }
@@ -290,7 +291,6 @@ fn spawn_background_tasks(
 }
 
 async fn get_active_guilds(db: &Database) -> Result<Vec<u64>> {
- 
     let rows = sqlx::query(
         "SELECT DISTINCT guild_id FROM violations WHERE timestamp >= datetime('now', '-1 day')",
     )
@@ -331,7 +331,6 @@ fn build_oauth_handler() -> Option<(OAuthHandler, String)> {
 async fn main() -> Result<()> {
     let _ = dotenvy::dotenv();
 
-   
     tracing_subscriber::registry()
         .with(tracing_subscriber::fmt::layer())
         .with(
@@ -411,7 +410,7 @@ async fn main() -> Result<()> {
         regex_filter,
         message_buffer,
         Some(gemini_analyzer),
-        discord_client,
+        Arc::new(discord_client),
     )
     .with_rules_engine(RulesEngine::new(db.clone()))
     .with_warning_system(warning_system.clone())
@@ -442,7 +441,6 @@ async fn main() -> Result<()> {
         ));
     tracing::info!("Notification service initialized");
 
-    
     let oauth_handler = build_oauth_handler();
 
     spawn_background_tasks(
@@ -455,7 +453,6 @@ async fn main() -> Result<()> {
         db.clone(),
     );
     tracing::info!("Background tasks spawned");
-
 
     if let Some((oauth, client_id)) = oauth_handler {
         let dashboard_url =
@@ -517,14 +514,14 @@ async fn main() -> Result<()> {
     let mut client = Client::builder(&config.discord_token, intents)
         .event_handler(handler)
         .await
-        .map_err(|e| murdoch::error::MurdochError::DiscordApi(Box::new(e)))?;
+        .map_err(|e| murdoch::error::MurdochError::PlatformApi(format!("Discord init: {}", e)))?;
 
     tracing::info!("Starting Discord client...");
 
     client
         .start()
         .await
-        .map_err(|e| murdoch::error::MurdochError::DiscordApi(Box::new(e)))?;
+        .map_err(|e| murdoch::error::MurdochError::PlatformApi(format!("Discord start: {}", e)))?;
 
     Ok(())
 }

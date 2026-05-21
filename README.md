@@ -300,6 +300,7 @@ View warnings for a specific user.
 ```
 
 Displays:
+
 - Current warning level
 - Whether user was previously kicked
 - Recent violation history (last 5)
@@ -379,9 +380,11 @@ MIT License. See [LICENSE](LICENSE) for details.
 5. Submit a pull request
 
 ## Acknowledgments
+
 #RustAfricaHackathon
+
 - [Serenity](https://github.com/serenity-rs/serenity) - Discord API library
 - [Axum](https://github.com/tokio-rs/axum) - Web framework
 - [Google Gemini](https://ai.google.dev/) - AI content analysis
 - [proptest](https://github.com/proptest-rs/proptest) - Property-based testing
-#RustAfricaHackathon
+  #RustAfricaHackathon
