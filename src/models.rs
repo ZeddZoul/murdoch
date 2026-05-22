@@ -112,6 +112,19 @@ pub enum FlushTrigger {
     Manual,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ModerationTier {
+    Free = 1,
+    Standard = 2,
+    Pro = 3,
+}
+
+impl Default for ModerationTier {
+    fn default() -> Self {
+        ModerationTier::Standard
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use crate::models::{DetectionLayer, SeverityLevel, ViolationReport};

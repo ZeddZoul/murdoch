@@ -5,6 +5,7 @@
 
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+use std::collections::HashMap;
 
 use crate::models::{BufferedMessage, FlushTrigger};
 
@@ -32,13 +33,21 @@ pub const DEFAULT_TIMEOUT_SECS: u64 = 30;
 
 
 
+struct GuildBuffer {
+    primary: Vec<BufferedMessage>,
+    secondary: Vec<BufferedMessage>,
+    last_flush: Instant,
+    flushing: bool,
+}
+
 pub struct MessageBuffer {
-    primary: Arc<Mutex<Vec<BufferedMessage>>>,
-    secondary: Arc<Mutex<Vec<BufferedMessage>>>,
-    last_flush: Arc<Mutex<Instant>>,
+    pub primary: Arc<Mutex<Vec<BufferedMessage>>>,
+    pub secondary: Arc<Mutex<Vec<BufferedMessage>>>,
+    pub last_flush: Arc<Mutex<Instant>>,
+    pub flushing: Arc<Mutex<bool>>,
+    buffers: Arc<Mutex<HashMap<u64, GuildBuffer>>>,
     flush_threshold: usize,
     timeout_secs: u64,
-    flushing: Arc<Mutex<bool>>,
 }
 
 impl MessageBuffer {
@@ -51,33 +60,60 @@ impl MessageBuffer {
             primary: Arc::new(Mutex::new(Vec::new())),
             secondary: Arc::new(Mutex::new(Vec::new())),
             last_flush: Arc::new(Mutex::new(Instant::now())),
+            flushing: Arc::new(Mutex::new(false)),
+            buffers: Arc::new(Mutex::new(HashMap::new())),
             flush_threshold,
             timeout_secs,
-            flushing: Arc::new(Mutex::new(false)),
         }
     }
 
-    
+    pub fn add_for_guild(&self, guild_id: u64, message: BufferedMessage, threshold: usize) -> Option<FlushTrigger> {
+        if guild_id == 0 {
+            let is_flushing = *self.flushing.lock().expect("flushing lock");
+            let buffer = if is_flushing {
+                &self.secondary
+            } else {
+                &self.primary
+            };
+
+            let mut buf = buffer.lock().expect("buffer lock");
+            buf.push(message);
+
+            if buf.len() >= threshold {
+                Some(FlushTrigger::CountThreshold)
+            } else {
+                None
+            }
+        } else {
+            let mut buffers = self.buffers.lock().expect("buffers lock");
+            let entry = buffers.entry(guild_id).or_insert_with(|| GuildBuffer {
+                primary: Vec::new(),
+                secondary: Vec::new(),
+                last_flush: Instant::now(),
+                flushing: false,
+            });
+
+            let dest = if entry.flushing {
+                &mut entry.secondary
+            } else {
+                &mut entry.primary
+            };
+
+            dest.push(message);
+
+            if dest.len() >= threshold {
+                Some(FlushTrigger::CountThreshold)
+            } else {
+                None
+            }
+        }
+    }
+
     pub fn add(&self, message: BufferedMessage) -> Option<FlushTrigger> {
-        let is_flushing = *self.flushing.lock().expect("flushing lock");
-
-        let buffer = if is_flushing {
-            &self.secondary
-        } else {
-            &self.primary
-        };
-
-        let mut buf = buffer.lock().expect("buffer lock");
-        buf.push(message);
-
-        if buf.len() >= self.flush_threshold {
-            Some(FlushTrigger::CountThreshold)
-        } else {
-            None
-        }
+        let guild_id = message.community_id.unwrap_or(0);
+        self.add_for_guild(guild_id, message, self.flush_threshold)
     }
 
-    
     pub fn should_flush(&self) -> Option<FlushTrigger> {
         let last = *self.last_flush.lock().expect("last_flush lock");
         let primary = self.primary.lock().expect("primary lock");
@@ -93,7 +129,56 @@ impl MessageBuffer {
         }
     }
 
-    
+    pub fn get_guilds_needing_flush<F>(&self, get_timeout: F) -> Vec<u64>
+    where
+        F: Fn(u64) -> u64,
+    {
+        let buffers = self.buffers.lock().expect("buffers lock");
+        let mut needing_flush = Vec::new();
+        
+        // Also check guild 0 (for tests and global queue compatibility)
+        {
+            let primary = self.primary.lock().expect("primary lock");
+            if !primary.is_empty() {
+                let last = *self.last_flush.lock().expect("last_flush lock");
+                if last.elapsed().as_secs() >= get_timeout(0) {
+                    needing_flush.push(0);
+                }
+            }
+        }
+
+        for (&guild_id, gb) in buffers.iter() {
+            if gb.primary.is_empty() {
+                continue;
+            }
+            let timeout_secs = get_timeout(guild_id);
+            if gb.last_flush.elapsed().as_secs() >= timeout_secs {
+                needing_flush.push(guild_id);
+            }
+        }
+        needing_flush
+    }
+
+    pub fn flush_guild(&self, guild_id: u64) -> Vec<BufferedMessage> {
+        if guild_id == 0 {
+            self.flush()
+        } else {
+            let mut buffers = self.buffers.lock().expect("buffers lock");
+            let Some(gb) = buffers.get_mut(&guild_id) else {
+                return Vec::new();
+            };
+
+            gb.flushing = true;
+            let messages = std::mem::take(&mut gb.primary);
+            gb.last_flush = Instant::now();
+
+            gb.primary = std::mem::take(&mut gb.secondary);
+            gb.flushing = false;
+
+            messages
+        }
+    }
+
     pub fn flush(&self) -> Vec<BufferedMessage> {
         {
             let mut flushing = self.flushing.lock().expect("flushing lock");
@@ -105,13 +190,11 @@ impl MessageBuffer {
             std::mem::take(&mut *primary)
         };
 
-        
         {
             let mut last = self.last_flush.lock().expect("last_flush lock");
             *last = Instant::now();
         }
 
-        
         {
             let mut primary = self.primary.lock().expect("primary lock");
             let mut secondary = self.secondary.lock().expect("secondary lock");
@@ -124,7 +207,24 @@ impl MessageBuffer {
         messages
     }
 
-    
+    pub fn return_messages_to_guild(&self, guild_id: u64, messages: Vec<BufferedMessage>) {
+        if guild_id == 0 {
+            self.return_messages(messages);
+        } else {
+            let mut buffers = self.buffers.lock().expect("buffers lock");
+            let gb = buffers.entry(guild_id).or_insert_with(|| GuildBuffer {
+                primary: Vec::new(),
+                secondary: Vec::new(),
+                last_flush: Instant::now(),
+                flushing: false,
+            });
+
+            let mut returned = messages;
+            returned.append(&mut gb.primary);
+            gb.primary = returned;
+        }
+    }
+
     pub fn return_messages(&self, messages: Vec<BufferedMessage>) {
         let mut primary = self.primary.lock().expect("primary lock");
         let mut returned = messages;
@@ -133,7 +233,13 @@ impl MessageBuffer {
     }
 
     pub fn len(&self) -> usize {
-        self.primary.lock().expect("primary lock").len()
+        let primary_len = self.primary.lock().expect("primary lock").len();
+        let secondary_len = self.secondary.lock().expect("secondary lock").len();
+        
+        let buffers = self.buffers.lock().expect("buffers lock");
+        let map_len: usize = buffers.values().map(|gb| gb.primary.len() + gb.secondary.len()).sum();
+        
+        primary_len + secondary_len + map_len
     }
 
     pub fn is_empty(&self) -> bool {
@@ -142,6 +248,24 @@ impl MessageBuffer {
 
     pub fn is_flushing(&self) -> bool {
         *self.flushing.lock().expect("flushing lock")
+    }
+
+    pub fn active_guilds(&self) -> Vec<u64> {
+        let buffers = self.buffers.lock().expect("buffers lock");
+        buffers.keys().cloned().collect()
+    }
+
+    pub fn should_flush_guild(&self, guild_id: u64, timeout_secs: u64) -> bool {
+        let buffers = self.buffers.lock().expect("buffers lock");
+        let Some(gb) = buffers.get(&guild_id) else {
+            return false;
+        };
+
+        if gb.primary.is_empty() {
+            return false;
+        }
+
+        gb.last_flush.elapsed().as_secs() >= timeout_secs
     }
 }
 
