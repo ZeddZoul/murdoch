@@ -138,8 +138,13 @@ impl Database {
             .await
             .map_err(|e| MurdochError::Database(format!("Failed to initialize schema: {}", e)))?;
 
-        // Safely add column if it doesn't exist
+        // Safely add columns if they don't exist (migrations)
         let _ = sqlx::query("ALTER TABLE server_config ADD COLUMN moderation_tier INTEGER DEFAULT 2")
+            .execute(&self.pool)
+            .await;
+
+        // Link sessions to Murdoch users
+        let _ = sqlx::query("ALTER TABLE sessions ADD COLUMN murdoch_user_id TEXT REFERENCES murdoch_users(id)")
             .execute(&self.pool)
             .await;
 
@@ -496,6 +501,19 @@ impl Database {
 
 
 const SCHEMA: &str = r#"
+-- Murdoch user accounts (primary identity)
+CREATE TABLE IF NOT EXISTS murdoch_users (
+    id TEXT PRIMARY KEY,
+    email TEXT UNIQUE,
+    password_hash TEXT,
+    name TEXT NOT NULL,
+    avatar_url TEXT,
+    google_id TEXT UNIQUE,
+    auth_provider TEXT NOT NULL DEFAULT 'email' CHECK(auth_provider IN ('email', 'google')),
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT DEFAULT CURRENT_TIMESTAMP
+);
+
 -- Server configurations
 CREATE TABLE IF NOT EXISTS server_config (
     guild_id INTEGER PRIMARY KEY,
@@ -665,6 +683,33 @@ CREATE TABLE IF NOT EXISTS backup_history (
     verification_error TEXT
 );
 
+-- Connected platform credentials per dashboard user
+CREATE TABLE IF NOT EXISTS connected_platforms (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id TEXT NOT NULL,
+    platform TEXT NOT NULL,
+    platform_user_id TEXT NOT NULL,
+    platform_username TEXT,
+    access_token TEXT NOT NULL,
+    refresh_token TEXT,
+    token_expires_at TEXT,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(user_id, platform)
+);
+
+-- Platform communities (guilds, subreddits, workspaces, etc.)
+CREATE TABLE IF NOT EXISTS platform_communities (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    platform TEXT NOT NULL,
+    community_id TEXT NOT NULL,
+    community_name TEXT NOT NULL,
+    icon_url TEXT,
+    bot_active INTEGER DEFAULT 0,
+    added_by TEXT NOT NULL,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE(platform, community_id)
+);
+
 -- Indexes
 CREATE INDEX IF NOT EXISTS idx_warnings_user_guild ON user_warnings(user_id, guild_id);
 CREATE INDEX IF NOT EXISTS idx_violations_user_guild ON violations(user_id, guild_id);
@@ -674,7 +719,6 @@ CREATE INDEX IF NOT EXISTS idx_metrics_guild_hour ON metrics_hourly(guild_id, ho
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(token_expires_at);
 CREATE INDEX IF NOT EXISTS idx_audit_guild ON audit_log(guild_id);
-CREATE INDEX IF NOT EXISTS idx_user_cache_updated ON user_cache(updated_at);
 CREATE INDEX IF NOT EXISTS idx_role_assignments_guild ON role_assignments(guild_id);
 CREATE INDEX IF NOT EXISTS idx_export_history_guild ON export_history(guild_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_notifications_guild_user ON notifications(guild_id, user_id, read);
@@ -682,6 +726,9 @@ CREATE INDEX IF NOT EXISTS idx_violations_guild_timestamp ON violations(guild_id
 CREATE INDEX IF NOT EXISTS idx_violations_severity ON violations(severity);
 CREATE INDEX IF NOT EXISTS idx_user_warnings_guild ON user_warnings(guild_id);
 CREATE INDEX IF NOT EXISTS idx_metrics_hourly_guild_hour ON metrics_hourly(guild_id, hour DESC);
+CREATE INDEX IF NOT EXISTS idx_connected_platforms_user ON connected_platforms(user_id);
+CREATE INDEX IF NOT EXISTS idx_platform_communities_platform ON platform_communities(platform, community_id);
+CREATE INDEX IF NOT EXISTS idx_user_cache_updated ON user_cache(updated_at);
 "#;
 
 #[cfg(test)]

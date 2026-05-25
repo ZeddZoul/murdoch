@@ -197,11 +197,7 @@ impl ModDirectorPipeline {
                     let guild_id = message.community_id.unwrap_or(0);
                     let server_config = self.get_server_config(guild_id).await;
 
-                    let (threshold, _timeout) = match server_config.moderation_tier {
-                        crate::models::ModerationTier::Free => (15, 20),
-                        crate::models::ModerationTier::Standard => (10, 10),
-                        crate::models::ModerationTier::Pro => (5, 3),
-                    };
+                    let threshold = self.platform.tier_threshold(server_config.moderation_tier);
 
                     let buffered = BufferedMessage {
                         message_id: message.message_id,
@@ -650,11 +646,7 @@ pub fn spawn_flush_task(pipeline: Arc<ModDirectorPipeline>) {
             let active_guilds = pipeline.buffer().active_guilds();
             for guild_id in active_guilds {
                 let config = pipeline.get_server_config(guild_id).await;
-                let timeout_secs = match config.moderation_tier {
-                    crate::models::ModerationTier::Free => 20,
-                    crate::models::ModerationTier::Standard => 10,
-                    crate::models::ModerationTier::Pro => 3,
-                };
+                let timeout_secs = pipeline.platform.tier_timeout_secs(config.moderation_tier);
 
                 if pipeline.buffer().should_flush_guild(guild_id, timeout_secs) {
                     if let Err(e) = pipeline.flush_buffer_for_guild(guild_id).await {

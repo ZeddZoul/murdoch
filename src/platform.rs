@@ -7,7 +7,7 @@
 use async_trait::async_trait;
 
 use crate::error::Result;
-use crate::models::{SeverityLevel, ViolationReport};
+use crate::models::{SeverityLevel, ViolationReport, ModerationTier};
 use crate::warnings::WarningLevel;
 
 /// Information about a user resolved from the platform.
@@ -54,6 +54,24 @@ pub struct IncomingMessage {
 pub trait PlatformAdapter: Send + Sync {
     /// Returns the name of the platform (e.g., "discord", "telegram", "slack").
     fn platform_name(&self) -> &'static str;
+
+    /// Get the message/comment count threshold for a given moderation tier on this platform.
+    fn tier_threshold(&self, tier: ModerationTier) -> usize {
+        match tier {
+            ModerationTier::Free => 15,
+            ModerationTier::Standard => 10,
+            ModerationTier::Pro => 5,
+        }
+    }
+
+    /// Get the timeout duration in seconds for a given moderation tier on this platform.
+    fn tier_timeout_secs(&self, tier: ModerationTier) -> u64 {
+        match tier {
+            ModerationTier::Free => 20,
+            ModerationTier::Standard => 10,
+            ModerationTier::Pro => 3,
+        }
+    }
 
     /// Delete a message from a channel.
     async fn delete_message(&self, channel_id: u64, message_id: u64) -> Result<()>;

@@ -46,7 +46,6 @@ hex = "0.4"
 # HTTP server for health checks
 axum = { version = "0.8", features = ["ws"] }
 tower = "0.5"
-tower-http = { version = "0.6", features = ["fs"] }
 
 # Database
 sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite"] }
@@ -61,6 +60,9 @@ uuid = { version = "1", features = ["v4", "serde"] }
 # URL encoding for OAuth
 urlencoding = "2"
 async-trait = "0.1.89"
+
+# Password hashing
+argon2 = "0.5"
 
 [dev-dependencies]
 # Property-based testing

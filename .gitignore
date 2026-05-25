@@ -16,3 +16,8 @@
 
 .DS_Store
 Thumbs.db
+
+# Dashboard
+node_modules/
+dashboard/.next/
+dashboard/out/

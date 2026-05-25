@@ -19,6 +19,7 @@ pub mod platform;
 pub mod pipeline;
 pub mod raid;
 pub mod rbac;
+pub mod reddit;
 pub mod rules;
 pub mod session;
 pub mod user_service;
