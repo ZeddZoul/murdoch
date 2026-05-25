@@ -1,8 +1,9 @@
-
 use std::collections::HashMap;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::Mutex as TokioMutex;
+use sha2::{Sha256, Digest};
 
 use governor::{Quota, RateLimiter as GovRateLimiter};
 use serde::{Deserialize, Serialize};
@@ -113,10 +114,17 @@ type RateLimiter = GovRateLimiter<
     governor::clock::DefaultClock,
 >;
 
+pub struct CachedContentInfo {
+    pub name: String,
+    pub rules_hash: String,
+    pub expires_at: std::time::Instant,
+}
+
 pub struct GeminiAnalyzer {
     client: reqwest::Client,
     api_key: String,
     rate_limiter: Arc<RateLimiter>,
+    content_caches: Arc<TokioMutex<HashMap<u64, CachedContentInfo>>>,
 }
 
 impl GeminiAnalyzer {
@@ -142,6 +150,7 @@ impl GeminiAnalyzer {
             client,
             api_key,
             rate_limiter,
+            content_caches: Arc::new(TokioMutex::new(HashMap::new())),
         }
     }
 
@@ -266,6 +275,7 @@ impl GeminiAnalyzer {
                     text: MODERATION_SYSTEM_PROMPT.to_string(),
                 }],
             }),
+            cached_content: None,
         }
     }
 
@@ -308,16 +318,36 @@ impl GeminiAnalyzer {
             return Ok(EnhancedAnalysisResponse::default());
         }
 
+        let guild_id = messages.first().and_then(|m| m.community_id).unwrap_or(0);
+        let rules_text = context.server_rules.as_deref().unwrap_or("");
+
         tracing::info!(
             message_count = messages.len(),
             context_messages = context.recent_messages.len(),
-            has_rules = context.server_rules.is_some(),
+            has_rules = !rules_text.is_empty(),
+            guild_id = guild_id,
             "Starting enhanced Gemini API analysis with context"
         );
 
         self.rate_limiter.until_ready().await;
 
-        let request = self.build_enhanced_request(&messages, &context);
+        let mut request = None;
+        if guild_id != 0 {
+            match self.get_or_create_cache(guild_id, rules_text).await {
+                Ok(cache_name) => {
+                    tracing::debug!(guild_id = guild_id, cache_name = %cache_name, "Using cached context");
+                    request = Some(self.build_enhanced_request_with_cache(&messages, &context, cache_name));
+                }
+                Err(e) => {
+                    tracing::warn!(guild_id = guild_id, error = %e, "Failed to use context caching. Falling back to uncached.");
+                }
+            }
+        }
+
+        let request = request.unwrap_or_else(|| {
+            self.build_enhanced_request(&messages, &context)
+        });
+
         let url = format!("{}?key={}", GEMINI_API_URL, self.api_key);
 
         let mut last_error = None;
@@ -401,6 +431,154 @@ impl GeminiAnalyzer {
         Err(MurdochError::Http(last_error.unwrap()))
     }
 
+    async fn get_or_create_cache(&self, guild_id: u64, rules_text: &str) -> Result<String> {
+        let system_prompt = self.build_cached_system_prompt(if rules_text.is_empty() { None } else { Some(rules_text) });
+        
+        let mut hasher = Sha256::new();
+        hasher.update(system_prompt.as_bytes());
+        let rules_hash = hex::encode(hasher.finalize());
+
+        {
+            let caches = self.content_caches.lock().await;
+            if let Some(cached) = caches.get(&guild_id) {
+                if cached.rules_hash == rules_hash && std::time::Instant::now() < cached.expires_at {
+                    return Ok(cached.name.clone());
+                }
+            }
+        }
+
+        let cache_name = self.create_cached_content(guild_id, &system_prompt).await?;
+
+        let mut caches = self.content_caches.lock().await;
+        caches.insert(guild_id, CachedContentInfo {
+            name: cache_name.clone(),
+            rules_hash,
+            expires_at: std::time::Instant::now() + std::time::Duration::from_secs(3300),
+        });
+
+        Ok(cache_name)
+    }
+
+    async fn create_cached_content(&self, guild_id: u64, system_prompt: &str) -> Result<String> {
+        let url = format!(
+            "https://generativelanguage.googleapis.com/v1beta/cachedContents?key={}",
+            self.api_key
+        );
+
+        let request = CreateCacheRequest {
+            model: "models/gemini-3-flash-preview".to_string(),
+            display_name: format!("murdoch-moderation-guild-{}", guild_id),
+            system_instruction: GeminiSystemInstruction {
+                parts: vec![GeminiPart {
+                    text: system_prompt.to_string(),
+                }],
+            },
+            ttl: "3600s".to_string(),
+        };
+
+        let response = self
+            .client
+            .post(&url)
+            .json(&request)
+            .send()
+            .await
+            .map_err(|e| MurdochError::GeminiApi(format!("Failed to send cache request: {}", e)))?;
+
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            tracing::error!(
+                status = %status,
+                body = %body,
+                "Gemini cachedContents API returned error status"
+            );
+            return Err(MurdochError::GeminiApi(format!(
+                "Cache creation failed: HTTP {}: {}",
+                status, body
+            )));
+        }
+
+        let cache_resp: CreateCacheResponse = response.json().await.map_err(|e| {
+            MurdochError::GeminiApi(format!("Failed to parse cache creation response: {}", e))
+        })?;
+
+        Ok(cache_resp.name)
+    }
+
+    fn build_cached_system_prompt(&self, server_rules: Option<&str>) -> String {
+        let rules_section = if let Some(rules) = server_rules {
+            if rules.trim().is_empty() {
+                "## Server Rules\nNo custom server rules defined. Apply standard community guidelines.".to_string()
+            } else {
+                let rule_lines: Vec<String> = rules
+                    .lines()
+                    .enumerate()
+                    .filter(|(_, line)| !line.trim().is_empty())
+                    .map(|(idx, line)| format!("- RULE_{}: {}", idx + 1, line.trim()))
+                    .collect();
+                format!(
+                    "## Server Rules (Reference by RULE_ID only)\n{}",
+                    rule_lines.join("\n")
+                )
+            }
+        } else {
+            "## Server Rules\nNo custom server rules defined. Apply standard community guidelines."
+                .to_string()
+        };
+
+        HARDENED_MODERATION_PROMPT
+            .replace("### Input Parameters\n{CONTEXT}", "### Input Parameters\nExpect context, user history, and messages to analyze in the conversation contents.")
+            .replace("{USER_HISTORY}", "")
+            .replace("{SERVER_RULES}", &rules_section)
+            .replace("### Messages to Analyze\n{MESSAGES}", "")
+    }
+
+    fn build_enhanced_request_with_cache(
+        &self,
+        messages: &[BufferedMessage],
+        context: &ConversationContext,
+        cache_name: String,
+    ) -> GeminiRequest {
+        let messages_text = messages
+            .iter()
+            .enumerate()
+            .map(|(idx, m)| {
+                format!(
+                    "[MSG_ID:{}] [USER_{}]: {}",
+                    m.message_id,
+                    idx + 1,
+                    m.content
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let context_section = if context.recent_messages.is_empty() {
+            "## Context\nNo prior conversation context available.".to_string()
+        } else {
+            format!(
+                "## Context\nRecent conversation (for context only):\n{}",
+                context.format_for_prompt()
+            )
+        };
+
+        let dynamic_text = format!(
+            "### Context & Messages for Analysis\n\n{}\n\n## User History\nUser history is tracked internally for severity weighting.\n\n### Messages to Analyze\n{}\n\nPlease analyze the messages above based on the system rules and OPSEC guidelines, and return strict JSON.",
+            context_section,
+            messages_text
+        );
+
+        GeminiRequest {
+            contents: vec![GeminiContent {
+                parts: vec![GeminiPart {
+                    text: dynamic_text,
+                }],
+            }],
+            system_instruction: None,
+            cached_content: Some(cache_name),
+        }
+    }
+
   
     fn build_enhanced_request(
         &self,
@@ -476,6 +654,7 @@ impl GeminiAnalyzer {
                     text: system_prompt,
                 }],
             }),
+            cached_content: None,
         }
     }
 
@@ -571,10 +750,26 @@ fn extract_json(text: &str) -> &str {
 }
 
 #[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CreateCacheRequest {
+    model: String,
+    display_name: String,
+    system_instruction: GeminiSystemInstruction,
+    ttl: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct CreateCacheResponse {
+    name: String,
+}
+
+#[derive(Debug, Serialize)]
 pub struct GeminiRequest {
     pub contents: Vec<GeminiContent>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub system_instruction: Option<GeminiSystemInstruction>,
+    #[serde(rename = "cachedContent", skip_serializing_if = "Option::is_none")]
+    pub cached_content: Option<String>,
 }
 
 

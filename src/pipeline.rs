@@ -11,7 +11,7 @@ use std::sync::Arc;
 use chrono::Utc;
 use tokio::sync::RwLock;
 
-use crate::analyzer::GeminiAnalyzer;
+use crate::analyzer::{GeminiAnalyzer, EnhancedAnalysisResponse};
 use crate::buffer::MessageBuffer;
 use crate::context::{ContextMessage, ContextTracker};
 use crate::database::Database;
@@ -27,6 +27,7 @@ use crate::warnings::WarningSystem;
 ///
 /// Platform-agnostic: accepts `IncomingMessage` and delegates actions
 /// through any `PlatformAdapter` implementation.
+#[derive(Clone)]
 pub struct ModDirectorPipeline {
     /// Layer 1: Regex filter for instant pattern matching.
     regex_filter: Arc<RegexFilter>,
@@ -193,7 +194,11 @@ impl ModDirectorPipeline {
                 let gemini_available = *self.gemini_available.read().await;
 
                 if gemini_available && self.gemini_analyzer.is_some() {
-                    // Layer 2: Buffer for semantic analysis
+                    let guild_id = message.community_id.unwrap_or(0);
+                    let server_config = self.get_server_config(guild_id).await;
+
+                    let threshold = self.platform.tier_threshold(server_config.moderation_tier);
+
                     let buffered = BufferedMessage {
                         message_id: message.message_id,
                         content: message.content.clone(),
@@ -203,9 +208,9 @@ impl ModDirectorPipeline {
                         timestamp: Utc::now(),
                     };
 
-                    if let Some(trigger) = self.message_buffer.add(buffered) {
+                    if let Some(trigger) = self.message_buffer.add_for_guild(guild_id, buffered, threshold) {
                         if matches!(trigger, FlushTrigger::CountThreshold) {
-                            self.flush_buffer().await?;
+                            self.flush_buffer_for_guild(guild_id).await?;
                         }
                     }
                 }
@@ -344,57 +349,49 @@ impl ModDirectorPipeline {
         }
     }
 
-    /// Flush the message buffer and process with Gemini.
-    pub async fn flush_buffer(&self) -> Result<()> {
+    /// Retrieve rules from the rules engine.
+    async fn get_server_rules(&self, guild_id: Option<u64>) -> Option<String> {
+        let rules_engine = self.rules_engine.as_ref()?;
+        let guild_id = guild_id?;
+        match rules_engine.get_rules(guild_id).await {
+            Ok(Some(rules)) => {
+                tracing::debug!(
+                    community_id = guild_id,
+                    "Using server-specific rules for analysis"
+                );
+                Some(rules.rules_text)
+            }
+            Ok(None) => {
+                tracing::debug!(community_id = guild_id, "No server rules configured");
+                None
+            }
+            Err(e) => {
+                tracing::warn!(community_id = guild_id, error = %e, "Failed to fetch server rules");
+                None
+            }
+        }
+    }
+
+    /// Flush the message buffer for a specific guild and process with Gemini.
+    pub async fn flush_buffer_for_guild(&self, guild_id: u64) -> Result<()> {
         let Some(analyzer) = &self.gemini_analyzer else {
             return Ok(());
         };
 
-        let messages = self.message_buffer.flush();
+        let messages = self.message_buffer.flush_guild(guild_id);
         if messages.is_empty() {
             return Ok(());
         }
 
-        tracing::debug!(count = messages.len(), "Flushing buffer to Gemini");
+        tracing::debug!(guild_id = guild_id, count = messages.len(), "Flushing buffer to Gemini");
 
         // Get channel ID from first message for context
         let channel_id = messages.first().map(|m| m.channel_id).unwrap_or(0);
 
-        // Get guild_id and server config
-        let guild_id = messages.first().and_then(|m| m.community_id);
-        let server_config = if let Some(gid) = guild_id {
-            self.get_server_config(gid).await
-        } else {
-            crate::database::ServerConfig::default()
-        };
+        let server_config = self.get_server_config(guild_id).await;
 
         // Get server rules if available
-        let server_rules = if let Some(rules_engine) = &self.rules_engine {
-            // Extract guild_id from first message
-            if let Some(guild_id) = guild_id {
-                match rules_engine.get_rules(guild_id).await {
-                    Ok(Some(rules)) => {
-                        tracing::debug!(
-                            community_id = guild_id,
-                            "Using server-specific rules for analysis"
-                        );
-                        Some(rules.rules_text)
-                    }
-                    Ok(None) => {
-                        tracing::debug!(community_id = guild_id, "No server rules configured");
-                        None
-                    }
-                    Err(e) => {
-                        tracing::warn!(community_id = guild_id, error = %e, "Failed to fetch server rules");
-                        None
-                    }
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        let server_rules = self.get_server_rules(Some(guild_id)).await;
 
         // Get conversation context
         let context = self
@@ -411,184 +408,200 @@ impl ModDirectorPipeline {
                 // Mark Gemini as available
                 *self.gemini_available.write().await = true;
 
-                // Handle coordinated harassment if detected
-                if response.coordinated_harassment.is_valid() {
-                    tracing::warn!(
-                        target_user = ?response.coordinated_harassment.target_user_id,
-                        participants = ?response.coordinated_harassment.participant_ids,
-                        "Coordinated harassment detected"
-                    );
-                    // TODO: Implement coordinated harassment response
-                }
-
-                // Handle escalation detection
-                if response.escalation_detected {
-                    tracing::warn!(
-                        escalating_user = ?response.escalating_user_id,
-                        "Escalation pattern detected"
-                    );
-                }
-
-                // Group violations by user for summarized notifications
-                use std::collections::HashMap;
-                let mut user_violations: HashMap<u64, Vec<crate::models::ViolationReport>> =
-                    HashMap::new();
-                let mut user_warning_levels: HashMap<u64, crate::warnings::WarningLevel> =
-                    HashMap::new();
-                let mut user_channel_ids: HashMap<u64, u64> = HashMap::new();
-                let mut user_community_ids: HashMap<u64, u64> = HashMap::new();
-
-                for violation in response.violations {
-                    // Find the original message
-                    let Some(original) = messages
-                        .iter()
-                        .find(|m| m.message_id.to_string() == violation.message_id)
-                    else {
-                        continue;
-                    };
-
-                    let severity = SeverityLevel::from_score(violation.severity);
-
-                    // Skip violations below server's severity threshold
-                    if violation.severity < server_config.severity_threshold {
-                        tracing::debug!(
-                            message_id = %original.message_id,
-                            severity = violation.severity,
-                            threshold = server_config.severity_threshold,
-                            "Skipping violation below threshold"
-                        );
-                        continue;
-                    }
-
-                    let report = ViolationReportBuilder::new()
-                        .message_id(original.message_id)
-                        .author_id(original.author_id)
-                        .channel_id(original.channel_id)
-                        .reason(violation.reason.clone())
-                        .severity(severity)
-                        .detection_layer(DetectionLayer::GeminiAnalyzer)
-                        .content(&original.content)
-                        .timestamp(Utc::now())
-                        .build()?;
-
-                    // Queue message deletion (but not individual notification)
-                    self.platform
-                        .delete_message(original.channel_id, original.message_id)
-                        .await?;
-
-                    let user_id = original.author_id;
-                    user_violations.entry(user_id).or_default().push(report);
-                    user_channel_ids.insert(user_id, original.channel_id);
-                    if let Some(community_id) = original.community_id {
-                        user_community_ids.insert(user_id, community_id);
-                    }
-
-                    // Record violation and get warning level
-                    if let Some(community_id) = original.community_id {
-                        let warning_level = self
-                            .handle_warning_escalation_silent(
-                                community_id,
-                                original.author_id,
-                                original.message_id,
-                                &violation.reason,
-                                &severity,
-                                "ai",
-                            )
-                            .await?;
-
-                        // Keep highest warning level for this user
-                        let current_level = user_warning_levels
-                            .get(&user_id)
-                            .cloned()
-                            .unwrap_or(crate::warnings::WarningLevel::None);
-                        if warning_level > current_level {
-                            user_warning_levels.insert(user_id, warning_level);
-                        }
-
-                        // Broadcast violation event to WebSocket clients
-                        self.broadcast_violation_event(
-                            community_id,
-                            user_id,
-                            match severity {
-                                SeverityLevel::High => "high",
-                                SeverityLevel::Medium => "medium",
-                                SeverityLevel::Low => "low",
-                            },
-                            &violation.reason,
-                            "message_deleted",
-                        )
-                        .await;
-                    }
-
-                    tracing::info!(
-                        message_id = %original.message_id,
-                        author_id = %original.author_id,
-                        severity = ?severity,
-                        "Gemini analyzer violation detected"
-                    );
-                }
-
-                // Send summarized notification per user
-                for (user_id, violations) in user_violations {
-                    if violations.is_empty() {
-                        continue;
-                    }
-
-                    let Some(channel_id) = user_channel_ids.get(&user_id).cloned() else {
-                        tracing::warn!(
-                            user_id = user_id,
-                            "No channel ID for user, skipping notification"
-                        );
-                        continue;
-                    };
-                    let warning_level = user_warning_levels
-                        .get(&user_id)
-                        .cloned()
-                        .unwrap_or(crate::warnings::WarningLevel::Warning);
-
-                    // Queue the warning action (timeout/kick/ban)
-                    if let Some(community_id) = user_community_ids.get(&user_id) {
-                        let first_reason = violations
-                            .first()
-                            .map(|v| v.reason.as_str())
-                            .unwrap_or("Multiple violations");
-                        self.platform
-                            .execute_warning_action(
-                                *community_id,
-                                user_id,
-                                &warning_level,
-                                first_reason,
-                            )
-                            .await?;
-                    }
-
-                    // Queue summarized notification
-                    self.platform
-                        .send_summary_notification(
-                            channel_id,
-                            user_id,
-                            &violations,
-                            &warning_level,
-                        )
-                        .await?;
-
-                    tracing::info!(user_id = user_id, "Sent summarized violation notification");
-                }
-
-                self.platform.process_queue().await?;
+                // Process response
+                self.process_analysis_response(response, &messages, &server_config).await?;
             }
             Err(e) => {
-                tracing::error!(error = %e, "Gemini analysis failed, returning messages to buffer");
+                tracing::error!(guild_id = guild_id, error = %e, "Gemini analysis failed, returning messages to buffer");
 
-                // Mark Gemini as unavailable for graceful degradation
+                // Mark Gemini as available for graceful degradation
                 *self.gemini_available.write().await = false;
 
                 // Return messages to buffer for retry
-                self.message_buffer.return_messages(messages);
+                self.message_buffer.return_messages_to_guild(guild_id, messages);
             }
         }
 
         Ok(())
+    }
+
+    /// Process analysis response violations and execute warnings/notifications.
+    async fn process_analysis_response(
+        &self,
+        response: EnhancedAnalysisResponse,
+        messages: &[BufferedMessage],
+        server_config: &crate::database::ServerConfig,
+    ) -> Result<()> {
+        // Handle coordinated harassment if detected
+        if response.coordinated_harassment.is_valid() {
+            tracing::warn!(
+                target_user = ?response.coordinated_harassment.target_user_id,
+                participants = ?response.coordinated_harassment.participant_ids,
+                "Coordinated harassment detected"
+            );
+        }
+
+        // Handle escalation detection
+        if response.escalation_detected {
+            tracing::warn!(
+                escalating_user = ?response.escalating_user_id,
+                "Escalation pattern detected"
+            );
+        }
+
+        // Group violations by user for summarized notifications
+        use std::collections::HashMap;
+        let mut user_violations: HashMap<u64, Vec<crate::models::ViolationReport>> =
+            HashMap::new();
+        let mut user_warning_levels: HashMap<u64, crate::warnings::WarningLevel> =
+            HashMap::new();
+        let mut user_channel_ids: HashMap<u64, u64> = HashMap::new();
+        let mut user_community_ids: HashMap<u64, u64> = HashMap::new();
+
+        for violation in response.violations {
+            // Find the original message
+            let Some(original) = messages
+                .iter()
+                .find(|m| m.message_id.to_string() == violation.message_id)
+            else {
+                continue;
+            };
+
+            let severity = SeverityLevel::from_score(violation.severity);
+
+            // Skip violations below server's severity threshold
+            if violation.severity < server_config.severity_threshold {
+                tracing::debug!(
+                    message_id = %original.message_id,
+                    severity = violation.severity,
+                    threshold = server_config.severity_threshold,
+                    "Skipping violation below threshold"
+                );
+                continue;
+            }
+
+            let report = ViolationReportBuilder::new()
+                .message_id(original.message_id)
+                .author_id(original.author_id)
+                .channel_id(original.channel_id)
+                .reason(violation.reason.clone())
+                .severity(severity)
+                .detection_layer(DetectionLayer::GeminiAnalyzer)
+                .content(&original.content)
+                .timestamp(Utc::now())
+                .build()?;
+
+            // Queue message deletion
+            self.platform
+                .delete_message(original.channel_id, original.message_id)
+                .await?;
+
+            let user_id = original.author_id;
+            user_violations.entry(user_id).or_default().push(report);
+            user_channel_ids.insert(user_id, original.channel_id);
+            if let Some(community_id) = original.community_id {
+                user_community_ids.insert(user_id, community_id);
+            }
+
+            // Record violation and get warning level
+            if let Some(community_id) = original.community_id {
+                let warning_level = self
+                    .handle_warning_escalation_silent(
+                        community_id,
+                        original.author_id,
+                        original.message_id,
+                        &violation.reason,
+                        &severity,
+                        "ai",
+                    )
+                    .await?;
+
+                // Keep highest warning level for this user
+                let current_level = user_warning_levels
+                    .get(&user_id)
+                    .cloned()
+                    .unwrap_or(crate::warnings::WarningLevel::None);
+                if warning_level > current_level {
+                    user_warning_levels.insert(user_id, warning_level);
+                }
+
+                // Broadcast violation event to WebSocket clients
+                self.broadcast_violation_event(
+                    community_id,
+                    user_id,
+                    match severity {
+                        SeverityLevel::High => "high",
+                        SeverityLevel::Medium => "medium",
+                        SeverityLevel::Low => "low",
+                    },
+                    &violation.reason,
+                    "message_deleted",
+                )
+                .await;
+            }
+
+            tracing::info!(
+                message_id = %original.message_id,
+                author_id = %original.author_id,
+                severity = ?severity,
+                "Gemini analyzer violation detected"
+            );
+        }
+
+        // Send summarized notification per user
+        for (user_id, violations) in user_violations {
+            if violations.is_empty() {
+                continue;
+            }
+
+            let Some(channel_id) = user_channel_ids.get(&user_id).cloned() else {
+                tracing::warn!(
+                    user_id = user_id,
+                    "No channel ID for user, skipping notification"
+                );
+                continue;
+            };
+            let warning_level = user_warning_levels
+                .get(&user_id)
+                .cloned()
+                .unwrap_or(crate::warnings::WarningLevel::Warning);
+
+            // Queue the warning action (timeout/kick/ban)
+            if let Some(community_id) = user_community_ids.get(&user_id) {
+                let first_reason = violations
+                    .first()
+                    .map(|v| v.reason.as_str())
+                    .unwrap_or("Multiple violations");
+                self.platform
+                    .execute_warning_action(
+                        *community_id,
+                        user_id,
+                        &warning_level,
+                        first_reason,
+                    )
+                    .await?;
+            }
+
+            // Queue summarized notification
+            self.platform
+                .send_summary_notification(
+                    channel_id,
+                    user_id,
+                    &violations,
+                    &warning_level,
+                )
+                .await?;
+
+            tracing::info!(user_id = user_id, "Sent summarized violation notification");
+        }
+
+        self.platform.process_queue().await?;
+        Ok(())
+    }
+
+    /// Flush the message buffer and process with Gemini (compatibility/default).
+    pub async fn flush_buffer(&self) -> Result<()> {
+        self.flush_buffer_for_guild(0).await
     }
 
     /// Check if a timeout flush is needed.
@@ -617,14 +630,28 @@ impl ModDirectorPipeline {
 /// Spawn a background task to check for timeout flushes.
 pub fn spawn_flush_task(pipeline: Arc<ModDirectorPipeline>) {
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
 
         loop {
             interval.tick().await;
 
+            // 1. Check guild 0 (compatibility / tests)
             if pipeline.should_flush() {
                 if let Err(e) = pipeline.flush_buffer().await {
-                    tracing::error!(error = %e, "Timeout flush failed");
+                    tracing::error!(error = %e, "Timeout flush for guild 0 failed");
+                }
+            }
+
+            // 2. Check active guilds
+            let active_guilds = pipeline.buffer().active_guilds();
+            for guild_id in active_guilds {
+                let config = pipeline.get_server_config(guild_id).await;
+                let timeout_secs = pipeline.platform.tier_timeout_secs(config.moderation_tier);
+
+                if pipeline.buffer().should_flush_guild(guild_id, timeout_secs) {
+                    if let Err(e) = pipeline.flush_buffer_for_guild(guild_id).await {
+                        tracing::error!(guild_id = guild_id, error = %e, "Timeout flush failed");
+                    }
                 }
             }
         }
@@ -637,10 +664,9 @@ mod tests {
     use crate::filter::{PatternSet, RegexFilter};
     use crate::models::FilterResult;
     use crate::pipeline::ModDirectorPipeline;
-    use crate::platform::{PlatformAdapter, IncomingMessage, PlatformUserInfo};
+    use crate::platform::PlatformAdapter;
     use crate::error::Result;
     use crate::models::ViolationReport;
-    use crate::warnings::WarningLevel;
     use async_trait::async_trait;
     use std::sync::Arc;
 

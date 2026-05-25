@@ -18,7 +18,7 @@ use chrono::{Datelike, Timelike};
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use tower::{Layer, Service};
-use tower_http::services::{ServeDir, ServeFile};
+
 
 use crate::database::Database;
 use crate::metrics::MetricsCollector;
@@ -394,6 +394,25 @@ pub struct ServerInfo {
     pub bot_present: bool,
 }
 
+#[derive(Serialize)]
+struct PlatformInfo {
+    id: String,
+    name: String,
+    icon: String,
+    connected: bool,
+    auth_url: String,
+    features: Vec<String>,
+    tier_timeouts: TierTimeouts,
+    timeout_unit: String,
+}
+
+#[derive(Serialize)]
+struct TierTimeouts {
+    free: u64,
+    standard: u64,
+    pro: u64,
+}
+
 #[derive(Deserialize)]
 pub struct OAuthCallback {
     pub code: String,
@@ -422,6 +441,7 @@ pub struct UpdateConfigRequest {
     pub buffer_timeout_secs: Option<u64>,
     pub buffer_threshold: Option<u32>,
     pub mod_role_id: Option<String>,
+    pub moderation_tier: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -492,6 +512,8 @@ pub struct HealthMetrics {
     pub warning: bool,
     #[serde(default)]
     pub limited_data: bool,
+    #[serde(default)]
+    pub status: String,
 }
 
 #[derive(Serialize, Default)]
@@ -728,6 +750,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/servers/{guild_id}/rules", delete(delete_rules))
         .route("/api/servers/{guild_id}/config", get(get_config))
         .route("/api/servers/{guild_id}/config", put(update_config))
+        .route("/api/servers/{guild_id}/disconnect", post(disconnect_server))
         .route("/api/servers/{guild_id}/warnings", get(list_warnings))
         .route(
             "/api/servers/{guild_id}/warnings/{user_id}",
@@ -776,18 +799,26 @@ pub fn build_router(state: AppState) -> Router {
             "/api/servers/{guild_id}/notification-preferences",
             put(update_notification_preferences),
         )
+        .route("/api/platforms", get(list_platforms))
+        .route("/api/platforms/{platform}/disconnect", post(disconnect_platform))
+        .route("/api/auth/register", post(auth_register))
+        .route("/api/auth/login/email", post(auth_login_email))
+        .route("/api/auth/google/login", get(auth_google_login))
+        .route("/api/auth/google/callback", get(auth_google_callback))
+        .route("/api/auth/connect/discord", get(auth_connect_discord))
+        .route("/api/auth/connect/discord/callback", get(auth_connect_discord_callback))
+        .route("/api/auth/reddit/login", get(reddit_auth_login))
+        .route("/api/auth/reddit/callback", get(reddit_auth_callback))
+        .route("/api/reddit/subreddits", get(list_reddit_subreddits))
+        .route("/api/reddit/subreddits/{name}/activate", post(activate_reddit_subreddit))
+        .route("/api/reddit/subreddits/{name}/deactivate", post(deactivate_reddit_subreddit))
         .route("/api/deduplication/stats", get(get_deduplication_stats))
         .route("/ws", get(websocket_handler))
         .layer(logging_layer)
         .layer(dedup_layer)
         .with_state(state);
 
-    // Serve static files from web/ directory with SPA fallback
-    let serve_dir = ServeDir::new("web").not_found_service(ServeFile::new("web/index.html"));
-
-    // Combine API routes with static file serving
-    // API routes take precedence, then static files
-    api_router.fallback_service(serve_dir)
+    api_router
 }
 
 async fn auth_login(State(state): State<AppState>) -> Redirect {
@@ -873,6 +904,38 @@ async fn auth_me(
 ) -> Result<Json<UserInfo>, ApiError> {
     tracing::debug!("auth_me called");
     let session = get_session(&state, &headers).await?;
+
+    // If this session has a murdoch_user_id, return that user's info
+    // Otherwise, fall back to the session's own fields (backward compat)
+    let murdoch_user_id: Option<String> = sqlx::query_scalar(
+        "SELECT murdoch_user_id FROM sessions WHERE id = ?"
+    )
+    .bind(&session.id)
+    .fetch_optional(state.db.pool())
+    .await
+    .ok()
+    .flatten();
+
+    if let Some(uid) = murdoch_user_id {
+        let row = sqlx::query_as::<_, (String, String, Option<String>)>(
+            "SELECT id, name, avatar_url FROM murdoch_users WHERE id = ?"
+        )
+        .bind(&uid)
+        .fetch_optional(state.db.pool())
+        .await
+        .map_err(|_| error_response(StatusCode::INTERNAL_SERVER_ERROR, "DB error"))?;
+
+        if let Some((id, name, avatar)) = row {
+            return Ok(Json(UserInfo {
+                id,
+                username: name,
+                avatar,
+                selected_guild_id: session.selected_guild_id,
+            }));
+        }
+    }
+
+    // Fallback for legacy Discord-only sessions
     tracing::debug!("Session found for user: {}", session.username);
     Ok(Json(UserInfo {
         id: session.user_id,
@@ -880,6 +943,462 @@ async fn auth_me(
         avatar: session.avatar,
         selected_guild_id: session.selected_guild_id,
     }))
+}
+
+// ─── Primary Auth: Email/Password Registration ──────────────────────
+
+#[derive(Deserialize)]
+struct RegisterRequest {
+    name: String,
+    email: String,
+    password: String,
+}
+
+async fn auth_register(
+    State(state): State<AppState>,
+    Json(body): Json<RegisterRequest>,
+) -> Result<(StatusCode, HeaderMap, Json<serde_json::Value>), ApiError> {
+    use argon2::PasswordHasher;
+
+    // Validate inputs
+    if body.name.trim().is_empty() || body.email.trim().is_empty() || body.password.len() < 8 {
+        return Err(error_response(
+            StatusCode::BAD_REQUEST,
+            "Name, email required. Password must be 8+ characters.",
+        ));
+    }
+
+    // Check if email already exists
+    let exists = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM murdoch_users WHERE email = ?)"
+    )
+    .bind(&body.email)
+    .fetch_one(state.db.pool())
+    .await
+    .unwrap_or(false);
+
+    if exists {
+        return Err(error_response(StatusCode::CONFLICT, "Email already registered"));
+    }
+
+    // Hash password
+    let salt = argon2::password_hash::SaltString::generate(&mut argon2::password_hash::rand_core::OsRng);
+    let password_hash = argon2::Argon2::default()
+        .hash_password(body.password.as_bytes(), &salt)
+        .map_err(|e| {
+            tracing::error!("Password hashing failed: {}", e);
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "Registration failed")
+        })?
+        .to_string();
+
+    let user_id = uuid::Uuid::new_v4().to_string();
+
+    sqlx::query(
+        "INSERT INTO murdoch_users (id, email, password_hash, name, auth_provider) VALUES (?, ?, ?, ?, 'email')"
+    )
+    .bind(&user_id)
+    .bind(&body.email)
+    .bind(&password_hash)
+    .bind(&body.name)
+    .execute(state.db.pool())
+    .await
+    .map_err(|e| {
+        tracing::error!("Failed to create user: {}", e);
+        error_response(StatusCode::INTERNAL_SERVER_ERROR, "Registration failed")
+    })?;
+
+    // Create session
+    let session_id = create_murdoch_session(&state, &user_id, &body.name, None).await?;
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "Set-Cookie",
+        format!(
+            "{}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800",
+            SESSION_COOKIE, session_id
+        )
+        .parse()
+        .unwrap(),
+    );
+
+    tracing::info!(user_id = %user_id, email = %body.email, "New user registered");
+
+    Ok((
+        StatusCode::CREATED,
+        headers,
+        Json(serde_json::json!({
+            "id": user_id,
+            "name": body.name,
+            "email": body.email,
+            "session_id": session_id,
+        })),
+    ))
+}
+
+// ─── Primary Auth: Email/Password Login ─────────────────────────────
+
+#[derive(Deserialize)]
+struct LoginEmailRequest {
+    email: String,
+    password: String,
+}
+
+async fn auth_login_email(
+    State(state): State<AppState>,
+    Json(body): Json<LoginEmailRequest>,
+) -> Result<(StatusCode, HeaderMap, Json<serde_json::Value>), ApiError> {
+    use argon2::PasswordVerifier;
+
+    let row = sqlx::query_as::<_, (String, String, Option<String>, Option<String>)>(
+        "SELECT id, name, password_hash, avatar_url FROM murdoch_users WHERE email = ?"
+    )
+    .bind(&body.email)
+    .fetch_optional(state.db.pool())
+    .await
+    .map_err(|_| error_response(StatusCode::INTERNAL_SERVER_ERROR, "Login failed"))?;
+
+    let (user_id, name, password_hash, avatar_url) = row.ok_or_else(|| {
+        error_response(StatusCode::UNAUTHORIZED, "Invalid email or password")
+    })?;
+
+    let password_hash = password_hash.ok_or_else(|| {
+        error_response(StatusCode::UNAUTHORIZED, "This account uses Google sign-in")
+    })?;
+
+    let parsed_hash = argon2::PasswordHash::new(&password_hash).map_err(|_| {
+        error_response(StatusCode::INTERNAL_SERVER_ERROR, "Login failed")
+    })?;
+
+    argon2::Argon2::default()
+        .verify_password(body.password.as_bytes(), &parsed_hash)
+        .map_err(|_| error_response(StatusCode::UNAUTHORIZED, "Invalid email or password"))?;
+
+    let session_id = create_murdoch_session(&state, &user_id, &name, avatar_url.as_deref()).await?;
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "Set-Cookie",
+        format!(
+            "{}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800",
+            SESSION_COOKIE, session_id
+        )
+        .parse()
+        .unwrap(),
+    );
+
+    tracing::info!(user_id = %user_id, "User logged in via email");
+
+    Ok((
+        StatusCode::OK,
+        headers,
+        Json(serde_json::json!({
+            "id": user_id,
+            "name": name,
+            "session_id": session_id,
+        })),
+    ))
+}
+
+// ─── Primary Auth: Google OAuth ─────────────────────────────────────
+
+async fn auth_google_login(State(state): State<AppState>) -> Result<Redirect, ApiError> {
+    let google_client_id = std::env::var("GOOGLE_CLIENT_ID").map_err(|_| {
+        error_response(StatusCode::SERVICE_UNAVAILABLE, "Google OAuth not configured")
+    })?;
+
+    let dashboard_url = &state.dashboard_url;
+    let redirect_uri = format!("{}/api/auth/google/callback", dashboard_url.trim_end_matches('/'));
+
+    let auth_url = format!(
+        "https://accounts.google.com/o/oauth2/v2/auth?client_id={}&redirect_uri={}&response_type=code&scope={}&access_type=offline&prompt=consent",
+        google_client_id,
+        urlencoding::encode(&redirect_uri),
+        urlencoding::encode("openid email profile")
+    );
+
+    Ok(Redirect::temporary(&auth_url))
+}
+
+async fn auth_google_callback(
+    State(state): State<AppState>,
+    Query(params): Query<HashMap<String, String>>,
+) -> Result<(StatusCode, HeaderMap, Redirect), ApiError> {
+    let code = params.get("code").ok_or_else(|| {
+        error_response(StatusCode::BAD_REQUEST, "Missing authorization code")
+    })?;
+
+    let google_client_id = std::env::var("GOOGLE_CLIENT_ID").map_err(|_| {
+        error_response(StatusCode::SERVICE_UNAVAILABLE, "Google not configured")
+    })?;
+    let google_client_secret = std::env::var("GOOGLE_CLIENT_SECRET").map_err(|_| {
+        error_response(StatusCode::SERVICE_UNAVAILABLE, "Google not configured")
+    })?;
+
+    let dashboard_url = &state.dashboard_url;
+    let redirect_uri = format!("{}/api/auth/google/callback", dashboard_url.trim_end_matches('/'));
+
+    // Exchange code for tokens
+    let http_client = reqwest::Client::new();
+    let token_resp = http_client
+        .post("https://oauth2.googleapis.com/token")
+        .form(&[
+            ("client_id", google_client_id.as_str()),
+            ("client_secret", google_client_secret.as_str()),
+            ("code", code.as_str()),
+            ("redirect_uri", redirect_uri.as_str()),
+            ("grant_type", "authorization_code"),
+        ])
+        .send()
+        .await
+        .map_err(|e| {
+            tracing::error!("Google token exchange failed: {}", e);
+            error_response(StatusCode::BAD_GATEWAY, "Google auth failed")
+        })?;
+
+    let tokens: serde_json::Value = token_resp.json().await.map_err(|e| {
+        tracing::error!("Failed to parse Google token response: {}", e);
+        error_response(StatusCode::BAD_GATEWAY, "Invalid Google response")
+    })?;
+
+    let access_token = tokens["access_token"].as_str().unwrap_or_default();
+
+    // Fetch Google user info
+    let userinfo = http_client
+        .get("https://www.googleapis.com/oauth2/v2/userinfo")
+        .header("Authorization", format!("Bearer {}", access_token))
+        .send()
+        .await
+        .map_err(|_| error_response(StatusCode::BAD_GATEWAY, "Failed to fetch Google profile"))?
+        .json::<serde_json::Value>()
+        .await
+        .map_err(|_| error_response(StatusCode::BAD_GATEWAY, "Invalid Google profile response"))?;
+
+    let google_id = userinfo["id"].as_str().unwrap_or_default().to_string();
+    let email = userinfo["email"].as_str().unwrap_or_default().to_string();
+    let name = userinfo["name"].as_str().unwrap_or("User").to_string();
+    let picture = userinfo["picture"].as_str().map(|s| s.to_string());
+
+    // Check if user already exists (by google_id or email)
+    let existing = sqlx::query_as::<_, (String, String)>(
+        "SELECT id, name FROM murdoch_users WHERE google_id = ? OR email = ? LIMIT 1"
+    )
+    .bind(&google_id)
+    .bind(&email)
+    .fetch_optional(state.db.pool())
+    .await
+    .map_err(|_| error_response(StatusCode::INTERNAL_SERVER_ERROR, "DB error"))?;
+
+    let user_id = if let Some((uid, _)) = existing {
+        // Update google_id and avatar if needed
+        let _ = sqlx::query(
+            "UPDATE murdoch_users SET google_id = ?, avatar_url = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?"
+        )
+        .bind(&google_id)
+        .bind(&picture)
+        .bind(&uid)
+        .execute(state.db.pool())
+        .await;
+        uid
+    } else {
+        // Create new user
+        let uid = uuid::Uuid::new_v4().to_string();
+        sqlx::query(
+            "INSERT INTO murdoch_users (id, email, name, avatar_url, google_id, auth_provider) VALUES (?, ?, ?, ?, ?, 'google')"
+        )
+        .bind(&uid)
+        .bind(&email)
+        .bind(&name)
+        .bind(&picture)
+        .bind(&google_id)
+        .execute(state.db.pool())
+        .await
+        .map_err(|e| {
+            tracing::error!("Failed to create Google user: {}", e);
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "Registration failed")
+        })?;
+        uid
+    };
+
+    let session_id = create_murdoch_session(&state, &user_id, &name, picture.as_deref()).await?;
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        "Set-Cookie",
+        format!(
+            "{}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age=604800",
+            SESSION_COOKIE, session_id
+        )
+        .parse()
+        .unwrap(),
+    );
+
+    tracing::info!(user_id = %user_id, email = %email, "User logged in via Google");
+
+    let redirect_url = format!("{}/dashboard", state.dashboard_url);
+    Ok((StatusCode::FOUND, headers, Redirect::to(&redirect_url)))
+}
+
+// ─── Connect Discord (Secondary Platform) ───────────────────────────
+
+async fn auth_connect_discord(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Redirect, ApiError> {
+    let _session = get_session(&state, &headers).await?;
+
+    let scopes = "identify guilds";
+    let dashboard_url = &state.dashboard_url;
+    let redirect_uri = format!("{}/api/auth/connect/discord/callback", dashboard_url.trim_end_matches('/'));
+
+    let url = format!(
+        "https://discord.com/api/oauth2/authorize?client_id={}&redirect_uri={}&response_type=code&scope={}",
+        state.client_id,
+        urlencoding::encode(&redirect_uri),
+        urlencoding::encode(scopes)
+    );
+
+    Ok(Redirect::temporary(&url))
+}
+
+async fn auth_connect_discord_callback(
+    State(state): State<AppState>,
+    Query(params): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Result<Redirect, ApiError> {
+    let session = get_session(&state, &headers).await?;
+
+    let code = params.get("code").ok_or_else(|| {
+        error_response(StatusCode::BAD_REQUEST, "Missing authorization code")
+    })?;
+
+    let dashboard_url = &state.dashboard_url;
+    let redirect_uri = format!("{}/api/auth/connect/discord/callback", dashboard_url.trim_end_matches('/'));
+
+    // Exchange code — reuse the OAuth handler but with a different redirect_uri
+    let http_client = reqwest::Client::new();
+    let client_secret = std::env::var("DISCORD_CLIENT_SECRET").unwrap_or_default();
+
+    let token_resp = http_client
+        .post("https://discord.com/api/oauth2/token")
+        .form(&[
+            ("client_id", state.client_id.as_str()),
+            ("client_secret", client_secret.as_str()),
+            ("grant_type", "authorization_code"),
+            ("code", code.as_str()),
+            ("redirect_uri", redirect_uri.as_str()),
+        ])
+        .send()
+        .await
+        .map_err(|e| {
+            tracing::error!("Discord connect token exchange failed: {}", e);
+            error_response(StatusCode::BAD_GATEWAY, "Discord connect failed")
+        })?;
+
+    let tokens: serde_json::Value = token_resp.json().await.map_err(|_| {
+        error_response(StatusCode::BAD_GATEWAY, "Invalid Discord response")
+    })?;
+
+    let access_token = tokens["access_token"].as_str().unwrap_or_default();
+    let refresh_token = tokens["refresh_token"].as_str().unwrap_or_default();
+
+    // Fetch Discord user info
+    let discord_user = http_client
+        .get("https://discord.com/api/users/@me")
+        .header("Authorization", format!("Bearer {}", access_token))
+        .send()
+        .await
+        .map_err(|_| error_response(StatusCode::BAD_GATEWAY, "Failed to fetch Discord profile"))?
+        .json::<serde_json::Value>()
+        .await
+        .map_err(|_| error_response(StatusCode::BAD_GATEWAY, "Invalid Discord response"))?;
+
+    let discord_user_id = discord_user["id"].as_str().unwrap_or_default();
+    let discord_username = discord_user["username"].as_str().unwrap_or_default();
+
+    // Get the murdoch_user_id from the current session
+    let murdoch_user_id: Option<String> = sqlx::query_scalar(
+        "SELECT murdoch_user_id FROM sessions WHERE id = ?"
+    )
+    .bind(&session.id)
+    .fetch_optional(state.db.pool())
+    .await
+    .ok()
+    .flatten();
+
+    let uid = murdoch_user_id.unwrap_or(session.user_id.clone());
+
+    // Upsert into connected_platforms
+    sqlx::query(
+        "INSERT INTO connected_platforms (user_id, platform, platform_user_id, platform_username, access_token, refresh_token)
+         VALUES (?, 'discord', ?, ?, ?, ?)
+         ON CONFLICT(user_id, platform) DO UPDATE SET
+            platform_user_id = excluded.platform_user_id,
+            platform_username = excluded.platform_username,
+            access_token = excluded.access_token,
+            refresh_token = excluded.refresh_token"
+    )
+    .bind(&uid)
+    .bind(discord_user_id)
+    .bind(discord_username)
+    .bind(access_token)
+    .bind(refresh_token)
+    .execute(state.db.pool())
+    .await
+    .map_err(|e| {
+        tracing::error!("Failed to save Discord connection: {}", e);
+        error_response(StatusCode::INTERNAL_SERVER_ERROR, "Failed to save connection")
+    })?;
+
+    // Also update the session's access_token/refresh_token for backward-compatible guild fetching
+    let _ = state.session_manager.update_tokens(
+        &session.id,
+        &crate::oauth::OAuthTokens {
+            access_token: access_token.to_string(),
+            refresh_token: refresh_token.to_string(),
+            expires_in: 604800,
+            token_type: "Bearer".to_string(),
+            scope: "identify guilds".to_string(),
+        }
+    ).await;
+
+    tracing::info!(user_id = %uid, discord_user = %discord_username, "Discord account connected");
+
+    let redirect_url = format!("{}/dashboard", state.dashboard_url);
+    Ok(Redirect::temporary(&redirect_url))
+}
+
+// ─── Helper: Create a Murdoch user session ──────────────────────────
+
+async fn create_murdoch_session(
+    state: &AppState,
+    user_id: &str,
+    name: &str,
+    avatar: Option<&str>,
+) -> Result<String, ApiError> {
+    let session_id = uuid::Uuid::new_v4().to_string();
+    let now = chrono::Utc::now();
+    let expires = now + chrono::Duration::days(7);
+
+    sqlx::query(
+        "INSERT INTO sessions (id, user_id, username, avatar, access_token, refresh_token, token_expires_at, created_at, last_accessed, murdoch_user_id)
+         VALUES (?, ?, ?, ?, '', '', ?, ?, ?, ?)"
+    )
+    .bind(&session_id)
+    .bind(user_id)
+    .bind(name)
+    .bind(avatar)
+    .bind(expires.to_rfc3339())
+    .bind(now.to_rfc3339())
+    .bind(now.to_rfc3339())
+    .bind(user_id)
+    .execute(state.db.pool())
+    .await
+    .map_err(|e| {
+        tracing::error!("Failed to create session: {}", e);
+        error_response(StatusCode::INTERNAL_SERVER_ERROR, "Session creation failed")
+    })?;
+
+    Ok(session_id)
 }
 
 async fn get_client_config(State(state): State<AppState>) -> Json<serde_json::Value> {
@@ -919,7 +1438,10 @@ async fn list_servers(
                 .await
             {
                 Ok(_) => true,
-                Err(_) => false,
+                Err(e) => {
+                    tracing::error!("get_guild error for {}: {:?}", guild_id_u64, e);
+                    false
+                }
             }
         } else {
             // Fallback: check if we have any data for this guild
@@ -942,6 +1464,449 @@ async fn list_servers(
     }
 
     Ok(Json(serde_json::json!({ "servers": servers })))
+}
+
+/// List all supported platforms and their connection status for the current user.
+async fn list_platforms(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    // Try to get session, but don't require it — unauthenticated users see platforms as disconnected
+    let session = get_session(&state, &headers).await.ok();
+    let user_id = session.as_ref().map(|s| s.user_id.clone());
+
+    // Check which platforms the user has connected
+    let mut discord_connected = false;
+    let mut reddit_connected = false;
+
+    if let Some(uid) = &user_id {
+        // Discord is connected if they have a row in connected_platforms
+        discord_connected = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM connected_platforms WHERE user_id = ? AND platform = 'discord')",
+        )
+        .bind(uid)
+        .fetch_one(state.db.pool())
+        .await
+        .unwrap_or(false);
+
+        // Fallback: if they logged in via legacy Discord OAuth, also consider them connected
+        if !discord_connected && !session.as_ref().map_or(true, |s| s.access_token.is_empty()) {
+            discord_connected = true;
+        }
+
+        // Reddit is connected if they have a row in connected_platforms
+        reddit_connected = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM connected_platforms WHERE user_id = ? AND platform = 'reddit')",
+        )
+        .bind(uid)
+        .fetch_one(state.db.pool())
+        .await
+        .unwrap_or(false);
+    }
+
+    let platforms = vec![
+        PlatformInfo {
+            id: "discord".to_string(),
+            name: "Discord".to_string(),
+            icon: "discord".to_string(),
+            connected: discord_connected,
+            auth_url: "/api/auth/connect/discord".to_string(),
+            features: vec![
+                "real_time".to_string(),
+                "roles".to_string(),
+                "embeds".to_string(),
+                "slash_commands".to_string(),
+            ],
+            tier_timeouts: TierTimeouts {
+                free: 20,
+                standard: 10,
+                pro: 3,
+            },
+            timeout_unit: "seconds".to_string(),
+        },
+        PlatformInfo {
+            id: "reddit".to_string(),
+            name: "Reddit".to_string(),
+            icon: "reddit".to_string(),
+            connected: reddit_connected,
+            auth_url: "/api/auth/reddit/login".to_string(),
+            features: vec![
+                "comments".to_string(),
+                "posts".to_string(),
+                "modmail".to_string(),
+                "subreddit_rules".to_string(),
+            ],
+            tier_timeouts: TierTimeouts {
+                free: 1200,
+                standard: 600,
+                pro: 180,
+            },
+            timeout_unit: "seconds".to_string(),
+        },
+    ];
+
+    Ok(Json(serde_json::json!({ "platforms": platforms })))
+}
+
+async fn disconnect_platform(
+    State(state): State<AppState>,
+    Path(platform): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let session = get_session(&state, &headers).await?;
+
+    sqlx::query("DELETE FROM connected_platforms WHERE user_id = ? AND platform = ?")
+        .bind(&session.user_id)
+        .bind(&platform)
+        .execute(state.db.pool())
+        .await
+        .map_err(|e| {
+            tracing::error!("Failed to disconnect platform: {}", e);
+            error_response(StatusCode::INTERNAL_SERVER_ERROR, "Database error")
+        })?;
+
+    if platform == "discord" {
+        let _ = sqlx::query("UPDATE sessions SET access_token = '', refresh_token = '' WHERE id = ?")
+            .bind(&session.id)
+            .execute(state.db.pool())
+            .await;
+    }
+
+    let _ = sqlx::query("UPDATE platform_communities SET bot_active = 0 WHERE platform = ? AND added_by = ?")
+        .bind(&platform)
+        .bind(&session.user_id)
+        .execute(state.db.pool())
+        .await;
+
+    tracing::info!(platform = %platform, user_id = %session.user_id, "Platform disconnected successfully");
+
+    Ok(Json(serde_json::json!({ "success": true })))
+}
+
+/// Redirect to Reddit OAuth authorization page.
+async fn reddit_auth_login(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Redirect, ApiError> {
+    let _session = get_session(&state, &headers).await?;
+
+    let reddit_client_id = std::env::var("REDDIT_CLIENT_ID").map_err(|_| {
+        error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Reddit integration not configured",
+        )
+    })?;
+
+    let dashboard_url = &state.dashboard_url;
+    let redirect_uri = format!("{}/api/auth/reddit/callback", dashboard_url.trim_end_matches('/'));
+    let state_token = uuid::Uuid::new_v4().to_string();
+
+    let auth_url = format!(
+        "https://www.reddit.com/api/v1/authorize?client_id={}&response_type=code&state={}&redirect_uri={}&duration=permanent&scope={}",
+        reddit_client_id,
+        urlencoding::encode(&state_token),
+        urlencoding::encode(&redirect_uri),
+        urlencoding::encode("identity mysubreddits modposts modmail modcontributors modself read")
+    );
+
+    Ok(Redirect::temporary(&auth_url))
+}
+
+/// Handle Reddit OAuth callback — exchange code for tokens and store.
+async fn reddit_auth_callback(
+    State(state): State<AppState>,
+    Query(params): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Result<Redirect, ApiError> {
+    let session = get_session(&state, &headers).await?;
+
+    let code = params.get("code").ok_or_else(|| {
+        error_response(StatusCode::BAD_REQUEST, "Missing authorization code")
+    })?;
+
+    let reddit_client_id = std::env::var("REDDIT_CLIENT_ID").map_err(|_| {
+        error_response(StatusCode::SERVICE_UNAVAILABLE, "Reddit not configured")
+    })?;
+    let reddit_client_secret = std::env::var("REDDIT_CLIENT_SECRET").map_err(|_| {
+        error_response(StatusCode::SERVICE_UNAVAILABLE, "Reddit not configured")
+    })?;
+
+    let dashboard_url = &state.dashboard_url;
+    let redirect_uri = format!("{}/api/auth/reddit/callback", dashboard_url.trim_end_matches('/'));
+
+    // Exchange code for tokens
+    let http_client = reqwest::Client::new();
+    let token_response = http_client
+        .post("https://www.reddit.com/api/v1/access_token")
+        .basic_auth(&reddit_client_id, Some(&reddit_client_secret))
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("redirect_uri", &redirect_uri),
+        ])
+        .header("User-Agent", "Murdoch:v0.1.0 (by /u/MurdochBot)")
+        .send()
+        .await
+        .map_err(|e| {
+            tracing::error!("Reddit token exchange failed: {}", e);
+            error_response(StatusCode::BAD_GATEWAY, "Reddit token exchange failed")
+        })?;
+
+    if !token_response.status().is_success() {
+        let body = token_response.text().await.unwrap_or_default();
+        tracing::error!("Reddit token exchange error: {}", body);
+        return Err(error_response(StatusCode::BAD_GATEWAY, "Reddit auth failed"));
+    }
+
+    let tokens: serde_json::Value = token_response.json().await.map_err(|e| {
+        tracing::error!("Failed to parse Reddit token response: {}", e);
+        error_response(StatusCode::BAD_GATEWAY, "Invalid Reddit response")
+    })?;
+
+    let access_token = tokens["access_token"].as_str().unwrap_or_default();
+    let refresh_token = tokens["refresh_token"].as_str().unwrap_or_default();
+
+    // Fetch Reddit user info
+    let me_response = http_client
+        .get("https://oauth.reddit.com/api/v1/me")
+        .header("Authorization", format!("Bearer {}", access_token))
+        .header("User-Agent", "Murdoch:v0.1.0 (by /u/MurdochBot)")
+        .send()
+        .await
+        .map_err(|e| {
+            tracing::error!("Failed to fetch Reddit user: {}", e);
+            error_response(StatusCode::BAD_GATEWAY, "Failed to fetch Reddit profile")
+        })?;
+
+    let me: serde_json::Value = me_response.json().await.map_err(|e| {
+        tracing::error!("Failed to parse Reddit user response: {}", e);
+        error_response(StatusCode::BAD_GATEWAY, "Invalid Reddit response")
+    })?;
+
+    let reddit_user_id = me["id"].as_str().unwrap_or_default();
+    let reddit_username = me["name"].as_str().unwrap_or_default();
+
+    // Upsert into connected_platforms
+    sqlx::query(
+        "INSERT INTO connected_platforms (user_id, platform, platform_user_id, platform_username, access_token, refresh_token)
+         VALUES (?, 'reddit', ?, ?, ?, ?)
+         ON CONFLICT(user_id, platform) DO UPDATE SET
+            platform_user_id = excluded.platform_user_id,
+            platform_username = excluded.platform_username,
+            access_token = excluded.access_token,
+            refresh_token = excluded.refresh_token"
+    )
+    .bind(&session.user_id)
+    .bind(reddit_user_id)
+    .bind(reddit_username)
+    .bind(access_token)
+    .bind(refresh_token)
+    .execute(state.db.pool())
+    .await
+    .map_err(|e| {
+        tracing::error!("Failed to save Reddit credentials: {}", e);
+        error_response(StatusCode::INTERNAL_SERVER_ERROR, "Failed to save connection")
+    })?;
+
+    tracing::info!(
+        user_id = %session.user_id,
+        reddit_user = %reddit_username,
+        "Reddit account connected"
+    );
+
+    // Redirect back to dashboard
+    let redirect_url = format!("{}/dashboard/reddit", state.dashboard_url);
+    Ok(Redirect::temporary(&redirect_url))
+}
+
+/// List subreddits the connected Reddit user moderates.
+async fn list_reddit_subreddits(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let session = get_session(&state, &headers).await?;
+
+    // Get Reddit credentials
+    let row = sqlx::query_as::<_, (String, String)>(
+        "SELECT access_token, COALESCE(refresh_token, '') FROM connected_platforms WHERE user_id = ? AND platform = 'reddit'"
+    )
+    .bind(&session.user_id)
+    .fetch_optional(state.db.pool())
+    .await
+    .map_err(|e| {
+        tracing::error!("DB error fetching Reddit credentials: {}", e);
+        error_response(StatusCode::INTERNAL_SERVER_ERROR, "Database error")
+    })?;
+
+    let (access_token, _refresh_token) = row.ok_or_else(|| {
+        error_response(StatusCode::UNAUTHORIZED, "Reddit account not connected")
+    })?;
+
+    // Fetch moderated subreddits from Reddit API
+    let http_client = reqwest::Client::new();
+    let response = http_client
+        .get("https://oauth.reddit.com/subreddits/mine/moderator?limit=100")
+        .header("Authorization", format!("Bearer {}", access_token))
+        .header("User-Agent", "Murdoch:v0.1.0 (by /u/MurdochBot)")
+        .send()
+        .await
+        .map_err(|e| {
+            tracing::error!("Failed to fetch moderated subreddits: {}", e);
+            error_response(StatusCode::BAD_GATEWAY, "Failed to fetch subreddits")
+        })?;
+
+    if !response.status().is_success() {
+        let body = response.text().await.unwrap_or_default();
+        tracing::error!("Reddit API error: {}", body);
+        return Err(error_response(StatusCode::BAD_GATEWAY, "Reddit API error"));
+    }
+
+    let data: serde_json::Value = response.json().await.map_err(|e| {
+        tracing::error!("Failed to parse Reddit subreddits response: {}", e);
+        error_response(StatusCode::BAD_GATEWAY, "Invalid Reddit response")
+    })?;
+
+    // Parse subreddit listing
+    let children = data["data"]["children"].as_array();
+    let mut subreddits = Vec::new();
+
+    if let Some(children) = children {
+        for child in children {
+            let sub = &child["data"];
+            let name = sub["display_name"].as_str().unwrap_or_default();
+            let community_id = sub["name"].as_str().unwrap_or_default(); // t5_xxxxx fullname
+            let icon = sub["icon_img"].as_str().map(|s| s.to_string()).filter(|s| !s.is_empty())
+                .or_else(|| sub["community_icon"].as_str().map(|s| s.split('?').next().unwrap_or_default().to_string()).filter(|s| !s.is_empty()));
+            let subscribers = sub["subscribers"].as_u64().unwrap_or(0);
+
+            // Check if bot is active on this subreddit
+            let bot_active = sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM platform_communities WHERE platform = 'reddit' AND community_id = ? AND bot_active = 1)"
+            )
+            .bind(community_id)
+            .fetch_one(state.db.pool())
+            .await
+            .unwrap_or(false);
+
+            subreddits.push(serde_json::json!({
+                "id": community_id,
+                "name": format!("r/{}", name),
+                "display_name": name,
+                "icon": icon,
+                "subscribers": subscribers,
+                "bot_active": bot_active,
+            }));
+        }
+    }
+
+    Ok(Json(serde_json::json!({ "subreddits": subreddits })))
+}
+
+/// Activate Murdoch on a subreddit.
+async fn activate_reddit_subreddit(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let session = get_session(&state, &headers).await?;
+
+    // Verify user has Reddit connected
+    let has_reddit = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM connected_platforms WHERE user_id = ? AND platform = 'reddit')"
+    )
+    .bind(&session.user_id)
+    .fetch_one(state.db.pool())
+    .await
+    .unwrap_or(false);
+
+    if !has_reddit {
+        return Err(error_response(StatusCode::UNAUTHORIZED, "Reddit not connected"));
+    }
+
+    // Upsert into platform_communities
+    sqlx::query(
+        "INSERT INTO platform_communities (platform, community_id, community_name, bot_active, added_by)
+         VALUES ('reddit', ?, ?, 1, ?)
+         ON CONFLICT(platform, community_id) DO UPDATE SET bot_active = 1, community_name = excluded.community_name"
+    )
+    .bind(&name)
+    .bind(format!("r/{}", name))
+    .bind(&session.user_id)
+    .execute(state.db.pool())
+    .await
+    .map_err(|e| {
+        tracing::error!("Failed to activate subreddit: {}", e);
+        error_response(StatusCode::INTERNAL_SERVER_ERROR, "Failed to activate subreddit")
+    })?;
+
+    tracing::info!(subreddit = %name, user = %session.user_id, "Subreddit activated for moderation");
+
+    Ok(Json(serde_json::json!({ "success": true, "subreddit": name })))
+}
+
+async fn deactivate_reddit_subreddit(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let session = get_session(&state, &headers).await?;
+
+    let has_reddit = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM connected_platforms WHERE user_id = ? AND platform = 'reddit')"
+    )
+    .bind(&session.user_id)
+    .fetch_one(state.db.pool())
+    .await
+    .unwrap_or(false);
+
+    if !has_reddit {
+        return Err(error_response(StatusCode::UNAUTHORIZED, "Reddit not connected"));
+    }
+
+    sqlx::query(
+        "UPDATE platform_communities SET bot_active = 0 WHERE platform = 'reddit' AND community_id = ?"
+    )
+    .bind(&name)
+    .execute(state.db.pool())
+    .await
+    .map_err(|e| {
+        tracing::error!("Failed to deactivate subreddit: {}", e);
+        error_response(StatusCode::INTERNAL_SERVER_ERROR, "Failed to deactivate subreddit")
+    })?;
+
+    tracing::info!(subreddit = %name, user = %session.user_id, "Subreddit deactivated");
+
+    Ok(Json(serde_json::json!({ "success": true })))
+}
+
+async fn disconnect_server(
+    State(state): State<AppState>,
+    Path(guild_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let _session = verify_guild_admin(&state, &headers, &guild_id).await?;
+
+    let guild_id_u64: u64 = guild_id
+        .parse()
+        .map_err(|_| error_response(StatusCode::BAD_REQUEST, "Invalid guild ID"))?;
+
+    if let Some(http) = &state.discord_http {
+        let _ = http.leave_guild(serenity::model::id::GuildId::new(guild_id_u64)).await;
+    }
+
+    let _ = sqlx::query("DELETE FROM server_config WHERE guild_id = ?")
+        .bind(guild_id_u64 as i64)
+        .execute(state.db.pool())
+        .await;
+
+    let _ = sqlx::query("DELETE FROM platform_communities WHERE platform = 'discord' AND community_id = ?")
+        .bind(&guild_id)
+        .execute(state.db.pool())
+        .await;
+
+    tracing::info!(guild_id = %guild_id, "Discord guild disconnected and cleared");
+
+    Ok(Json(serde_json::json!({ "success": true })))
 }
 
 async fn select_server(
@@ -1267,6 +2232,23 @@ async fn get_health(
     // Check if we have limited data (no message tracking or less than 10 messages processed)
     let limited_data = current_snapshot.messages_processed < 10;
 
+    // Check if bot is present in the guild (active status)
+    let status = if let Some(http) = &state.discord_http {
+        match http
+            .get_guild(serenity::model::id::GuildId::new(guild_id_u64))
+            .await
+        {
+            Ok(_) => "ok".to_string(),
+            Err(e) => {
+                tracing::warn!("Failed to fetch guild info, marking as offline: {}", e);
+                "offline".to_string()
+            }
+        }
+    } else {
+        // Fallback or reddit
+        "ok".to_string()
+    };
+
     Ok(Json(HealthMetrics {
         health_score,
         violation_rate,
@@ -1274,6 +2256,7 @@ async fn get_health(
         trends,
         warning,
         limited_data,
+        status,
     }))
 }
 
@@ -1403,6 +2386,11 @@ async fn get_config(
         "buffer_timeout_secs": config.buffer_timeout_secs,
         "buffer_threshold": config.buffer_threshold,
         "mod_role_id": config.mod_role_id.map(|id| id.to_string()),
+        "moderation_tier": match config.moderation_tier {
+            crate::models::ModerationTier::Free => "Free",
+            crate::models::ModerationTier::Standard => "Standard",
+            crate::models::ModerationTier::Pro => "Pro",
+        },
     })))
 }
 
@@ -1454,6 +2442,13 @@ async fn update_config(
     if let Some(ref role_id) = req.mod_role_id {
         config.mod_role_id = role_id.parse().ok();
     }
+    if let Some(ref tier_str) = req.moderation_tier {
+        config.moderation_tier = match tier_str.to_lowercase().as_str() {
+            "free" => crate::models::ModerationTier::Free,
+            "pro" => crate::models::ModerationTier::Pro,
+            _ => crate::models::ModerationTier::Standard,
+        };
+    }
 
     state.db.set_server_config(&config).await.map_err(|_| {
         error_response(StatusCode::INTERNAL_SERVER_ERROR, "Failed to update config")
@@ -1477,6 +2472,9 @@ async fn update_config(
     }
     if req.mod_role_id.is_some() {
         changes.push("mod_role_id".to_string());
+    }
+    if req.moderation_tier.is_some() {
+        changes.push("moderation_tier".to_string());
     }
 
     let event = crate::websocket::WsEvent::ConfigUpdate(crate::websocket::ConfigUpdate {
@@ -2320,9 +3318,34 @@ async fn verify_guild_admin(
 ) -> Result<crate::database::Session, ApiError> {
     let session = get_session(state, headers).await?;
 
+    // Get the Discord access token — either from the session directly (legacy)
+    // or from connected_platforms (new Murdoch users)
+    let access_token = if !session.access_token.is_empty() {
+        session.access_token.clone()
+    } else {
+        // Check connected_platforms for Discord token
+        let token: Option<String> = sqlx::query_scalar(
+            "SELECT access_token FROM connected_platforms WHERE user_id = ? AND platform = 'discord'"
+        )
+        .bind(&session.user_id)
+        .fetch_optional(state.db.pool())
+        .await
+        .ok()
+        .flatten();
+
+        token.unwrap_or_default()
+    };
+
+    if access_token.is_empty() {
+        return Err(error_response(
+            StatusCode::FORBIDDEN,
+            "No Discord connection found. Connect Discord to manage servers.",
+        ));
+    }
+
     let guilds = state
         .oauth_handler
-        .get_admin_guilds(&session.access_token)
+        .get_admin_guilds(&access_token)
         .await
         .map_err(|_| error_response(StatusCode::BAD_GATEWAY, "Failed to verify guild access"))?;
 
