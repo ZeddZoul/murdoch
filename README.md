@@ -11,7 +11,7 @@ Traditional Discord moderation bots rely on keyword blacklists. They catch "bad 
 - **Creative spelling**: "b4d w0rd", "b.a.d w.o.r.d"
 - **Context-dependent toxicity**: Sarcasm, dog-whistles, coded language
 - **Escalating harassment**: Patterns that are fine individually but toxic together
-- **Social engineering**: Phishing attempts disguised as legitimate requests
+- **Social engineering**: Phishing attempts disguised as legitimate requests.
 
 Murdoch solves this with a three-layer pipeline that balances speed, accuracy, and cost.
 
